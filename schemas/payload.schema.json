@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/driucorado/oip/main/schemas/payload.schema.json",
+  "title": "OIP v0 application payload",
+  "type": "object",
+  "required": ["type"],
+  "properties": { "type": { "type": "string", "minLength": 1 } },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "oip.caps" } } },
+      "then": {
+        "required": ["caps"],
+        "properties": {
+          "app": { "type": "string" },
+          "caps": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "text/plain" } } },
+      "then": { "required": ["body"], "properties": { "body": { "type": "string" } } }
+    }
+  ]
+}

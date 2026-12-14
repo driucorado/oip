@@ -1,0 +1,22 @@
+{
+  "description": "OIP v0 invite URI vectors. 'valid' entries must parse to 'expect'; 'invalid' entries must be rejected.",
+  "valid": [
+    {
+      "uri": "oip://invite?v=0&r=aHR0cHM6Ly9yZWxheS5leGFtcGxlLm9yZw&m=bWFpbGJveC0x&s=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&k=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI&e=4102444800",
+      "expect": {
+        "relay": "https://relay.example.org",
+        "mailbox": "bWFpbGJveC0x",
+        "secret_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+        "fingerprint_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+        "expires": 4102444800
+      }
+    }
+  ],
+  "invalid": [
+    { "uri": "https://relay.example.org/invite", "reason": "wrong scheme" },
+    { "uri": "oip://invite?v=1&r=aHR0cHM6Ly9yZWxheS5leGFtcGxlLm9yZw&m=bWFpbGJveC0x&s=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&k=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI&e=4102444800", "reason": "unknown version" },
+    { "uri": "oip://invite?v=0&r=aHR0cHM6Ly9yZWxheS5leGFtcGxlLm9yZw&m=bWFpbGJveC0x&s=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&k=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI&e=1", "reason": "expired" },
+    { "uri": "oip://invite?v=0&r=aHR0cHM6Ly9yZWxheS5leGFtcGxlLm9yZw&m=bWFpbGJveC0x&s=AQEB&k=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI&e=4102444800", "reason": "secret not 32 bytes" },
+    { "uri": "oip://invite?v=0&m=bWFpbGJveC0x&s=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&k=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI&e=4102444800", "reason": "missing relay" }
+  ]
+}

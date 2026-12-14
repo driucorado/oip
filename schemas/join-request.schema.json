@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/driucorado/oip/main/schemas/join-request.schema.json",
+  "title": "OIP v0 JoinRequest",
+  "type": "object",
+  "required": ["kp", "reply", "mac"],
+  "additionalProperties": false,
+  "properties": {
+    "kp": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "TLS-serialized MLS KeyPackage (RFC 9420 §10), base64url no padding" },
+    "reply": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,64}$", "description": "Joiner's mailbox id on the same relay" },
+    "mac": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "HMAC-SHA256, base64url no padding" }
+  }
+}

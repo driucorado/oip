@@ -1,0 +1,346 @@
+//! OIP (Open Invite Protocol) v0 reference core: invite tokens + MLS bootstrap.
+//! Spec: ../../spec/01-invitation.md, ../../spec/02-handshake.md
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hmac::{Hmac, KeyInit, Mac};
+use openmls::prelude::{tls_codec::{DeserializeBytes as _, Serialize as _}, *};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const JOIN_MAC_LABEL: &[u8] = b"oip-join-v0";
+
+fn err(msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    msg.into()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn b64d(s: &str) -> Result<Vec<u8>> {
+    Ok(B64.decode(s)?)
+}
+
+fn arr32(v: Vec<u8>) -> Result<[u8; 32]> {
+    v.try_into().map_err(|_| err("expected 32 bytes"))
+}
+
+/// What travels out-of-band (QR / link / SMS). Holds no key material except a one-time secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invite {
+    /// Base URL of the relay hosting the inviter's mailbox.
+    pub relay: String,
+    /// Inviter's mailbox id on that relay.
+    pub mailbox: String,
+    /// One-time secret authenticating the join request (HMAC key).
+    pub secret: [u8; 32],
+    /// SHA-256 of the inviter's MLS signature public key: pins the inviter against MITM.
+    pub fingerprint: [u8; 32],
+    /// Unix seconds after which the invite is invalid.
+    pub expires: u64,
+}
+
+impl Invite {
+    pub fn to_uri(&self) -> String {
+        format!(
+            "oip://invite?v=0&r={}&m={}&s={}&k={}&e={}",
+            B64.encode(&self.relay),
+            self.mailbox,
+            B64.encode(self.secret),
+            B64.encode(self.fingerprint),
+            self.expires
+        )
+    }
+
+    pub fn parse(uri: &str) -> Result<Self> {
+        let query = uri.strip_prefix("oip://invite?").ok_or_else(|| err("not an oip invite"))?;
+        let get = |key: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+                .ok_or_else(|| err(&format!("invite missing '{key}'")))
+        };
+        if get("v")? != "0" {
+            return Err(err("unsupported invite version"));
+        }
+        let invite = Invite {
+            relay: String::from_utf8(b64d(get("r")?)?)?,
+            mailbox: get("m")?.to_string(),
+            secret: arr32(b64d(get("s")?)?)?,
+            fingerprint: arr32(b64d(get("k")?)?)?,
+            expires: get("e")?.parse()?,
+        };
+        if invite.expires < now() {
+            return Err(err("invite expired"));
+        }
+        Ok(invite)
+    }
+}
+
+/// Sent by the joiner to the inviter's mailbox.
+#[derive(Serialize, Deserialize)]
+pub struct JoinRequest {
+    /// TLS-serialized MLS KeyPackage, base64url.
+    pub kp: String,
+    /// Joiner's mailbox id (same relay) where the Welcome and later messages go.
+    pub reply: String,
+    /// HMAC-SHA256(secret, label || kp || reply), base64url.
+    pub mac: String,
+}
+
+fn join_mac(secret: &[u8; 32], kp: &[u8], reply: &str) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("any key length");
+    mac.update(JOIN_MAC_LABEL);
+    mac.update(kp);
+    mac.update(reply.as_bytes());
+    mac
+}
+
+/// One endpoint (app or agent): MLS identity plus, once connected, the 1:1 group.
+pub struct Party {
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    credential: CredentialWithKey,
+    group: Option<MlsGroup>,
+    /// Inviter side: the secret + expiry of the invite still open (single use).
+    pending_invite: Option<([u8; 32], u64)>,
+}
+
+impl Party {
+    pub fn new(name: &str) -> Result<Self> {
+        let provider = OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())?;
+        signer.store(provider.storage())?;
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(name.as_bytes().to_vec()).into(),
+            signature_key: signer.to_public_vec().into(),
+        };
+        Ok(Party { provider, signer, credential, group: None, pending_invite: None })
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.signer.to_public_vec()).into()
+    }
+
+    pub fn random_id(&self) -> Result<String> {
+        Ok(B64.encode(self.provider.rand().random_vec(16)?))
+    }
+
+    /// Inviter: create the MLS group and an invite for `relay`/`mailbox`, valid for `ttl_secs`.
+    pub fn create_invite(&mut self, relay: &str, mailbox: &str, ttl_secs: u64) -> Result<Invite> {
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .build();
+        self.group = Some(MlsGroup::new(&self.provider, &self.signer, &config, self.credential.clone())?);
+        let secret = arr32(self.provider.rand().random_vec(32)?)?;
+        let expires = now() + ttl_secs;
+        self.pending_invite = Some((secret, expires));
+        Ok(Invite {
+            relay: relay.to_string(),
+            mailbox: mailbox.to_string(),
+            secret,
+            fingerprint: self.fingerprint(),
+            expires,
+        })
+    }
+
+    /// Joiner: build the join request for `invite`. Returns (request JSON bytes, reply mailbox).
+    pub fn make_join(&self, invite: &Invite) -> Result<(Vec<u8>, String)> {
+        let kp = KeyPackage::builder()
+            .build(CIPHERSUITE, &self.provider, &self.signer, self.credential.clone())?
+            .key_package()
+            .tls_serialize_detached()?;
+        let reply = self.random_id()?;
+        let mac = join_mac(&invite.secret, &kp, &reply).finalize().into_bytes();
+        let req = JoinRequest { kp: B64.encode(&kp), reply: reply.clone(), mac: B64.encode(mac) };
+        Ok((serde_json::to_vec(&req)?, reply))
+    }
+
+    /// Inviter: verify a join request, add the joiner. Returns (Welcome bytes, joiner's mailbox).
+    /// The invite is consumed: a second join attempt fails.
+    pub fn accept_join(&mut self, request: &[u8]) -> Result<(Vec<u8>, String)> {
+        let (secret, expires) = self.pending_invite.ok_or_else(|| err("no open invite"))?;
+        if expires < now() {
+            return Err(err("invite expired"));
+        }
+        let req: JoinRequest = serde_json::from_slice(request)?;
+        let kp_bytes = b64d(&req.kp)?;
+        join_mac(&secret, &kp_bytes, &req.reply)
+            .verify_slice(&b64d(&req.mac)?)
+            .map_err(|_| err("join request MAC invalid"))?;
+        let kp = KeyPackageIn::tls_deserialize_exact_bytes(&kp_bytes)?
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)?;
+        let group = self.group.as_mut().ok_or_else(|| err("no group"))?;
+        let (_commit, welcome, _info) = group.add_members(&self.provider, &self.signer, &[kp])?;
+        group.merge_pending_commit(&self.provider)?;
+        self.pending_invite = None;
+        Ok((welcome.to_bytes()?, req.reply))
+    }
+
+    /// Joiner: process the Welcome and check the inviter's key matches the invite fingerprint.
+    pub fn process_welcome(&mut self, invite: &Invite, welcome: &[u8]) -> Result<()> {
+        let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact_bytes(welcome)?.extract() else {
+            return Err(err("expected a Welcome"));
+        };
+        let config = MlsGroupJoinConfig::builder().use_ratchet_tree_extension(true).build();
+        let group = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)?
+            .into_group(&self.provider)?;
+        let pinned = group
+            .members()
+            .any(|m| <[u8; 32]>::from(Sha256::digest(&m.signature_key)) == invite.fingerprint);
+        if !pinned {
+            return Err(err("inviter key does not match invite fingerprint (possible MITM)"));
+        }
+        self.group = Some(group);
+        Ok(())
+    }
+
+    /// Safety number both users can compare out-of-band (Signal-style). Same on both sides.
+    pub fn safety_number(&self) -> Result<String> {
+        let group = self.group.as_ref().ok_or_else(|| err("not connected"))?;
+        let mut keys: Vec<Vec<u8>> = group.members().map(|m| m.signature_key).collect();
+        keys.sort();
+        let digest = Sha256::digest(keys.concat());
+        Ok(digest[..15]
+            .chunks(3)
+            .map(|c| format!("{:05}", u32::from_be_bytes([0, c[0], c[1], c[2]]) % 100_000))
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let group = self.group.as_mut().ok_or_else(|| err("not connected"))?;
+        Ok(group.create_message(&self.provider, &self.signer, plaintext)?.to_bytes()?)
+    }
+
+    /// Returns the plaintext of an application message; `None` for handshake messages.
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Option<Vec<u8>>> {
+        let group = self.group.as_mut().ok_or_else(|| err("not connected"))?;
+        let msg = MlsMessageIn::tls_deserialize_exact_bytes(ciphertext)?
+            .try_into_protocol_message()
+            .map_err(|_| err("not a protocol message"))?;
+        match group.process_message(&self.provider, msg)?.into_content() {
+            ProcessedMessageContent::ApplicationMessage(m) => Ok(Some(m.into_bytes())),
+            ProcessedMessageContent::StagedCommitMessage(c) => {
+                group.merge_staged_commit(&self.provider, *c)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connect() -> (Party, Party, Invite) {
+        let mut alice = Party::new("app1/alice").unwrap();
+        let mut bob = Party::new("app2/bob").unwrap();
+        let invite = alice.create_invite("http://relay.example", "mbx1", 600).unwrap();
+        let parsed = Invite::parse(&invite.to_uri()).unwrap();
+        assert_eq!(parsed, invite);
+        let (req, _reply) = bob.make_join(&parsed).unwrap();
+        let (welcome, _) = alice.accept_join(&req).unwrap();
+        bob.process_welcome(&parsed, &welcome).unwrap();
+        (alice, bob, parsed)
+    }
+
+    #[test]
+    fn full_handshake_and_both_directions() {
+        let (mut alice, mut bob, _) = connect();
+        assert_eq!(alice.safety_number().unwrap(), bob.safety_number().unwrap());
+        let ct = alice.encrypt(b"hi bob").unwrap();
+        assert_eq!(bob.decrypt(&ct).unwrap().unwrap(), b"hi bob");
+        let ct = bob.encrypt(b"hi alice").unwrap();
+        assert_eq!(alice.decrypt(&ct).unwrap().unwrap(), b"hi alice");
+    }
+
+    #[test]
+    fn invite_is_single_use() {
+        let mut alice = Party::new("a").unwrap();
+        let invite = alice.create_invite("http://r", "m", 600).unwrap();
+        let (req, _) = Party::new("b").unwrap().make_join(&invite).unwrap();
+        alice.accept_join(&req).unwrap();
+        let (req2, _) = Party::new("c").unwrap().make_join(&invite).unwrap();
+        assert!(alice.accept_join(&req2).is_err());
+    }
+
+    #[test]
+    fn wrong_secret_rejected() {
+        let mut alice = Party::new("a").unwrap();
+        let mut invite = alice.create_invite("http://r", "m", 600).unwrap();
+        invite.secret[0] ^= 1;
+        let (req, _) = Party::new("mallory").unwrap().make_join(&invite).unwrap();
+        assert!(alice.accept_join(&req).is_err());
+    }
+
+    #[test]
+    fn mitm_inviter_rejected() {
+        // Mallory swaps in their own group but the invite pins Alice's key.
+        let mut alice = Party::new("a").unwrap();
+        let invite = alice.create_invite("http://r", "m", 600).unwrap();
+        let mut mallory = Party::new("mallory").unwrap();
+        mallory.create_invite("http://r", "m", 600).unwrap();
+        mallory.pending_invite = Some((invite.secret, invite.expires));
+        let mut bob = Party::new("b").unwrap();
+        let (req, _) = bob.make_join(&invite).unwrap();
+        let (welcome, _) = mallory.accept_join(&req).unwrap();
+        assert!(bob.process_welcome(&invite, &welcome).is_err());
+    }
+
+    #[test]
+    fn expired_and_malformed_invites_rejected() {
+        let mut alice = Party::new("a").unwrap();
+        let mut invite = alice.create_invite("http://r", "m", 600).unwrap();
+        invite.expires = 1;
+        assert!(Invite::parse(&invite.to_uri()).is_err());
+        assert!(Invite::parse("https://evil").is_err());
+        assert!(Invite::parse("oip://invite?v=0&r=xx").is_err());
+    }
+
+    // Conformance: shared test vectors in /test-vectors (any implementation must pass these).
+    fn vectors(name: &str) -> serde_json::Value {
+        let path = format!("{}/../../test-vectors/{name}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn vectors_invite() {
+        let v = vectors("invite.json");
+        for case in v["valid"].as_array().unwrap() {
+            let inv = Invite::parse(case["uri"].as_str().unwrap()).unwrap();
+            let e = &case["expect"];
+            assert_eq!(inv.relay, e["relay"].as_str().unwrap());
+            assert_eq!(inv.mailbox, e["mailbox"].as_str().unwrap());
+            assert_eq!(hex(&inv.secret), e["secret_hex"].as_str().unwrap());
+            assert_eq!(hex(&inv.fingerprint), e["fingerprint_hex"].as_str().unwrap());
+            assert_eq!(inv.expires, e["expires"].as_u64().unwrap());
+            assert_eq!(inv.to_uri(), case["uri"].as_str().unwrap());
+        }
+        for case in v["invalid"].as_array().unwrap() {
+            assert!(Invite::parse(case["uri"].as_str().unwrap()).is_err(), "{}", case["reason"]);
+        }
+    }
+
+    #[test]
+    fn vectors_join_mac() {
+        for case in vectors("join-mac.json")["vectors"].as_array().unwrap() {
+            let f = |k: &str| b64d(case[k].as_str().unwrap()).unwrap();
+            let secret = arr32(f("secret")).unwrap();
+            let mac = join_mac(&secret, &f("kp"), case["reply"].as_str().unwrap()).finalize().into_bytes();
+            assert_eq!(mac.as_slice(), f("mac").as_slice());
+        }
+    }
+}

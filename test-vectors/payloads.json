@@ -1,0 +1,8 @@
+{
+  "description": "OIP v0 application payloads (the plaintext inside MLS application messages).",
+  "valid": [
+    { "type": "oip.caps", "app": "app1", "caps": ["text/plain"] },
+    { "type": "text/plain", "body": "hello" },
+    { "type": "x-example.poll", "question": "lunch?", "options": ["yes", "no"] }
+  ]
+}

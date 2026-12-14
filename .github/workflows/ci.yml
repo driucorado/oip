@@ -1,0 +1,22 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo test
+        working-directory: reference
+      - run: cargo clippy -- -D warnings
+        working-directory: reference
+      - run: ./examples/two-apps/run.sh
+  schemas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run check-jsonschema --schemafile schemas/join-request.schema.json test-vectors/join-request.json
+      - run: |
+          python3 -c "import json; [print(json.dumps(p)) or open(f'/tmp/p{i}.json','w').write(json.dumps(p)) for i,p in enumerate(json.load(open('test-vectors/payloads.json'))['valid'])]"
+          pipx run check-jsonschema --schemafile schemas/payload.schema.json /tmp/p*.json
