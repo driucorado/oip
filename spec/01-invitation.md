@@ -18,6 +18,49 @@ oip://invite?v=0&r=<relay>&m=<mailbox>&s=<secret>&k=<fingerprint>&e=<expires>
 
 Base64url follows [RFC 4648 §5](https://www.rfc-editor.org/rfc/rfc4648#section-5) without padding. The typical length is about 250 characters, which fits in a QR code or two SMS segments.
 
+## Anatomy of an invite
+```mermaid
+flowchart LR
+    URI["oip://invite?..."]
+    URI --> V["v = 0<br/>version"]
+    URI --> R["r = relay URL<br/>where to send the join"]
+    URI --> M["m = mailbox id<br/>inviter's inbox"]
+    URI --> S["s = one-time secret<br/>proves you hold the invite"]
+    URI --> K["k = key fingerprint<br/>pins the inviter (anti-MITM)"]
+    URI --> E["e = expiry<br/>Unix seconds"]
+    classDef secret fill:#ffe8e8,stroke:#d33,color:#000
+    classDef pin fill:#e8ffe8,stroke:#3a3,color:#000
+    class S secret
+    class K pin
+```
+
+Only `s` is secret. The relay never sees it, because it travels only inside the invite. `k` is public, but it lets the joiner detect anyone who impersonates the inviter.
+
+## Invite lifecycle (inviter side)
+```mermaid
+stateDiagram-v2
+    [*] --> Open: create_invite (new MLS group, random secret)
+    Open --> Open: join request with bad MAC (rejected, invite stays open)
+    Open --> Used: first valid join (invite burned)
+    Open --> Expired: now > e
+    Used --> [*]
+    Expired --> [*]
+```
+
+## Parsing (joiner side)
+```mermaid
+flowchart TD
+    A["Receive text (QR scan / link tap)"] --> B{"starts with<br/>oip://invite?"}
+    B -- no --> X["reject: not an invite"]
+    B -- yes --> C{"v = 0?"}
+    C -- no --> X2["reject: unsupported version"]
+    C -- yes --> D{"r, m, s, k, e present<br/>and s, k are 32 bytes?"}
+    D -- no --> X3["reject: malformed"]
+    D -- yes --> F{"e > now?"}
+    F -- no --> X4["reject: expired"]
+    F -- yes --> OK["valid invite → start handshake"]
+```
+
 ## Rules
 - A parser MUST reject unknown schemes, unknown `v`, missing parameters, wrong lengths and expired invites.
 - Parameter order is not significant. Unknown parameters MUST be ignored, so future minor additions stay compatible.

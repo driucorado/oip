@@ -4,23 +4,103 @@ The handshake turns an invite into a two-member MLS group ([RFC 9420](https://ww
 
 **Ciphersuite:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001). Endpoints MUST support it. Negotiating other suites is future work.
 
+## The whole handshake
 ```mermaid
 sequenceDiagram
+    autonumber
+    actor U1 as User 1
     participant A as App1 (inviter)
     participant R as Relay
     participant B as App2 (joiner)
-    A->>A: create MLS group, secret, invite
-    A-->>B: invite URI (QR / SMS, out-of-band)
-    B->>B: parse + check expiry, create KeyPackage, pick reply mailbox
-    B->>R: POST /v0/mailbox/{m}  JoinRequest{kp, reply, mac}
-    A->>R: GET /v0/mailbox/{m}
-    A->>A: verify mac with secret, validate KeyPackage, add_members, burn invite
-    A->>R: POST /v0/mailbox/{reply}  MLS Welcome
-    B->>R: GET /v0/mailbox/{reply}
-    B->>B: join from Welcome, check a member key hashes to k
-    A->>R: oip.caps (MLS application message)
-    B->>R: oip.caps (MLS application message)
-    Note over A,B: both show the safety number for optional verification
+    actor U2 as User 2
+
+    rect rgb(235, 242, 255)
+    Note over A: Phase 1: Invite
+    A->>A: create 1-member MLS group
+    A->>A: generate secret s, set expiry e, k = SHA-256(my signature key)
+    A->>U1: show QR / link
+    U1-->>U2: share out-of-band (QR scan, SMS, chat...)
+    U2->>B: open link / scan QR
+    end
+
+    rect rgb(240, 255, 240)
+    Note over B: Phase 2: Join request
+    B->>B: parse invite, check expiry
+    B->>B: create MLS KeyPackage, random reply mailbox
+    B->>B: mac = HMAC(s, "oip-join-v0" + kp + reply)
+    B->>R: POST /v0/mailbox/m  JoinRequest {kp, reply, mac}
+    end
+
+    rect rgb(255, 248, 230)
+    Note over A: Phase 3: Accept
+    A->>R: GET /v0/mailbox/m
+    R-->>A: [JoinRequest]
+    alt MAC invalid, invite used or expired
+        A->>A: reject and keep waiting (invite stays open if unused)
+    else valid
+        A->>A: validate KeyPackage, add member, merge commit
+        A->>A: burn invite (single use)
+        A->>R: POST /v0/mailbox/reply  MLS Welcome
+    end
+    end
+
+    rect rgb(255, 240, 245)
+    Note over B: Phase 4: Verify inviter
+    B->>R: GET /v0/mailbox/reply
+    R-->>B: [Welcome, ...]
+    B->>B: join group from Welcome
+    alt no member key hashes to k
+        B->>U2: abort: possible man-in-the-middle
+    else key pin matches
+        B->>U2: connected
+    end
+    end
+
+    rect rgb(245, 240, 255)
+    Note over A,B: Phase 5: Negotiate and talk (all MLS-encrypted)
+    A->>R: oip.caps to mailbox reply
+    B->>R: oip.caps to mailbox m
+    R-->>B: App1 caps
+    R-->>A: App2 caps
+    A->>U1: safety number 96571 50421 ...
+    B->>U2: safety number 96571 50421 ...
+    U1-->>U2: optional: compare numbers in person or by call
+    end
+```
+
+## Who proves what to whom
+```mermaid
+flowchart LR
+    subgraph Invite["Invite (out-of-band)"]
+        S["secret s"]
+        K["fingerprint k"]
+    end
+    S -- "HMAC on JoinRequest proves<br/>'I hold the invite'" --> AJ["App1 trusts the joiner"]
+    K -- "member key hash = k proves<br/>'this group is really App1'" --> BJ["App2 trusts the inviter"]
+    SN["safety number"] -- "humans compare:<br/>catches a leaked or swapped invite" --> Both["both trust each other"]
+```
+
+## What the relay sees
+```mermaid
+flowchart LR
+    subgraph Sees["Relay sees"]
+        direction TB
+        v1["mailbox ids (random)"]
+        v2["KeyPackage (public key material)"]
+        v3["MAC value"]
+        v4["Welcome + messages (ciphertext)"]
+        v5["timing and sizes"]
+    end
+    subgraph Never["Relay never sees"]
+        direction TB
+        n1["invite secret s"]
+        n2["message plaintext"]
+        n3["MLS private keys"]
+    end
+    classDef bad fill:#fff3e0,stroke:#e65100,color:#000
+    classDef good fill:#e8f5e9,stroke:#2e7d32,color:#000
+    class v1,v2,v3,v4,v5 bad
+    class n1,n2,n3 good
 ```
 
 ## JoinRequest
@@ -44,6 +124,14 @@ A JSON object ([schema](../schemas/join-request.schema.json)):
 2. Keep any messages that arrive in the same fetch as the Welcome, and process them after joining.
 
 ## Safety number
+```mermaid
+flowchart LR
+    KA["App1 signature public key"] --> SORT["sort keys"]
+    KB["App2 signature public key"] --> SORT
+    SORT --> CAT["concatenate"] --> H["SHA-256"] --> T["first 15 bytes"]
+    T --> G["5 chunks of 3 bytes<br/>each mod 100000"] --> OUT["96571 50421 60786 22035 42311"]
+```
+
 Both sides compute `SHA-256(concat(sort(member signature public keys)))`. They render the first 15 bytes as 5 groups of 5 decimal digits (each 3-byte chunk taken mod 100000). If the numbers match, no key substitution happened, even if the invite channel was compromised.
 
 ## After the handshake

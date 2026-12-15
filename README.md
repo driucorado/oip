@@ -30,7 +30,24 @@ cargo run -p oip -- join 'oip://invite?...' --name app2   # terminal 3, then typ
 | [`conformance/`](conformance/README.md) | How to prove your app is OIP-compatible |
 | [`proposals/`](proposals/) | How the standard evolves. Anyone can propose a change. |
 
-## How it works (one paragraph)
+## How it works
+```mermaid
+sequenceDiagram
+    participant A as App1 (inviter)
+    participant R as Relay (sees only ciphertext)
+    participant B as App2 (joiner)
+    A-->>B: invite: QR / link / SMS (secret s + key pin k)
+    B->>R: JoinRequest (KeyPackage + HMAC with s)
+    R->>A: JoinRequest
+    A->>R: MLS Welcome
+    R->>B: Welcome
+    B->>B: check App1's key matches k
+    A->>B: oip.caps (E2EE)
+    B->>A: oip.caps (E2EE)
+    Note over A,B: E2EE chat + same safety number on both screens
+```
+More diagrams (layers, lifecycle, failure paths, attacks) are in [spec/](spec/00-overview.md).
+
 The invite carries a relay address, a mailbox id, a one-time secret and a **hash of the inviter's key**. The joiner posts an MLS KeyPackage, authenticated with the secret. The inviter adds the joiner to a 2-member MLS group and returns a Welcome. The joiner checks that the inviter's key matches the hash in the invite. A relay therefore cannot read messages or impersonate either side. Each app then announces its capabilities (`oip.caps`), and any content a peer doesn't understand degrades to a visible fallback. Details are in [spec/02-handshake.md](spec/02-handshake.md).
 
 ## Why not just use X?

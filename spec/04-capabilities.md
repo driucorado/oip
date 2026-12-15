@@ -15,6 +15,33 @@ The plaintext of every MLS application message is a UTF-8 JSON object with a `ty
 
 This is how "App1 has a cool feature" still works with App2. App2 either supports it, or its user sees a fallback.
 
+## Negotiation example
+App1 supports polls and App2 doesn't. Both stay usable.
+
+```mermaid
+sequenceDiagram
+    participant A as App1 (text, poll)
+    participant B as App2 (text only)
+    A->>B: oip.caps ["text/plain", "x-app1.poll"]
+    B->>A: oip.caps ["text/plain"]
+    Note over A: App2 lacks x-app1.poll
+    A->>B: text/plain "Poll: lunch? reply yes/no"
+    Note over A,B: fallback instead of a feature App2 can't show
+    B->>A: text/plain "yes"
+```
+
+## Receiving a payload
+```mermaid
+flowchart TD
+    M["MLS application message"] --> D["decrypt"] --> J{"valid JSON<br/>with type?"}
+    J -- no --> U["show: unsupported content"]
+    J -- yes --> T{"type"}
+    T -- "oip.caps" --> C["remember the peer's capabilities"]
+    T -- "text/plain" --> TXT["show the text"]
+    T -- "type in my caps" --> F["render the feature"]
+    T -- "unknown" --> U
+```
+
 ## Extension types
 - Use a reverse-DNS or `x-` prefix for private types, for example `com.example.poll` or `x-myapp.sticker`.
 - Promote a type to the shared registry through a [proposal](../proposals/).
