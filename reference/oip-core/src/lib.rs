@@ -102,6 +102,16 @@ fn join_mac(secret: &[u8; 32], kp: &[u8], reply: &str) -> Hmac<Sha256> {
     mac
 }
 
+/// On-disk form of a [`Party`]: MLS storage map plus the ids needed to reopen it. All bytes base64url.
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    storage: Vec<(String, String)>,
+    signer: String,
+    name: String,
+    group: Option<String>,
+    pending_invite: Option<(String, u64)>,
+}
+
 /// One endpoint (app or agent): MLS identity plus, once connected, the 1:1 group.
 pub struct Party {
     provider: OpenMlsRustCrypto,
@@ -202,6 +212,51 @@ impl Party {
         Ok(())
     }
 
+    /// Serialize the whole endpoint (keys, MLS group state, open invite) so an app can
+    /// restore it after a restart. The blob holds private keys: store it encrypted at rest.
+    pub fn save(&self) -> Result<Vec<u8>> {
+        let values = self.provider.storage().values.read().map_err(|_| err("storage lock poisoned"))?;
+        let snap = Snapshot {
+            storage: values.iter().map(|(k, v)| (B64.encode(k), B64.encode(v))).collect(),
+            signer: B64.encode(self.signer.to_public_vec()),
+            name: B64.encode(BasicCredential::try_from(self.credential.credential.clone())?.identity()),
+            group: self.group.as_ref().map(|g| B64.encode(g.group_id().as_slice())),
+            pending_invite: self.pending_invite.map(|(s, e)| (B64.encode(s), e)),
+        };
+        Ok(serde_json::to_vec(&snap)?)
+    }
+
+    /// Restore an endpoint written by [`Party::save`].
+    pub fn load(bytes: &[u8]) -> Result<Self> {
+        let snap: Snapshot = serde_json::from_slice(bytes)?;
+        let provider = OpenMlsRustCrypto::default();
+        {
+            let mut values = provider.storage().values.write().map_err(|_| err("storage lock poisoned"))?;
+            for (k, v) in &snap.storage {
+                values.insert(b64d(k)?, b64d(v)?);
+            }
+        }
+        let public = b64d(&snap.signer)?;
+        let signer = SignatureKeyPair::read(provider.storage(), &public, CIPHERSUITE.signature_algorithm())
+            .ok_or_else(|| err("signature key missing from snapshot"))?;
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(b64d(&snap.name)?).into(),
+            signature_key: public.into(),
+        };
+        let group = match &snap.group {
+            Some(id) => Some(
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&b64d(id)?))?
+                    .ok_or_else(|| err("group missing from snapshot"))?,
+            ),
+            None => None,
+        };
+        let pending_invite = match &snap.pending_invite {
+            Some((s, e)) => Some((arr32(b64d(s)?)?, *e)),
+            None => None,
+        };
+        Ok(Party { provider, signer, credential, group, pending_invite })
+    }
+
     /// Safety number both users can compare out-of-band (Signal-style). Same on both sides.
     pub fn safety_number(&self) -> Result<String> {
         let group = self.group.as_ref().ok_or_else(|| err("not connected"))?;
@@ -261,6 +316,27 @@ mod tests {
         assert_eq!(bob.decrypt(&ct).unwrap().unwrap(), b"hi bob");
         let ct = bob.encrypt(b"hi alice").unwrap();
         assert_eq!(alice.decrypt(&ct).unwrap().unwrap(), b"hi alice");
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let (alice, bob, _) = connect();
+        let mut alice = Party::load(&alice.save().unwrap()).unwrap();
+        let mut bob = Party::load(&bob.save().unwrap()).unwrap();
+        assert_eq!(alice.safety_number().unwrap(), bob.safety_number().unwrap());
+        let ct = alice.encrypt(b"after restart").unwrap();
+        assert_eq!(bob.decrypt(&ct).unwrap().unwrap(), b"after restart");
+        let ct = bob.encrypt(b"me too").unwrap();
+        assert_eq!(alice.decrypt(&ct).unwrap().unwrap(), b"me too");
+        // An open invite survives a restart and can still be redeemed.
+        let mut carol = Party::new("carol").unwrap();
+        let invite = carol.create_invite("http://r", "m", 600).unwrap();
+        let mut carol = Party::load(&carol.save().unwrap()).unwrap();
+        let mut dave = Party::new("dave").unwrap();
+        let (req, _) = dave.make_join(&invite).unwrap();
+        let (welcome, _) = carol.accept_join(&req).unwrap();
+        dave.process_welcome(&invite, &welcome).unwrap();
+        assert_eq!(carol.fingerprint(), invite.fingerprint);
     }
 
     #[test]
