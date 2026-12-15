@@ -26,9 +26,9 @@ sequenceDiagram
     rect rgb(240, 255, 240)
     Note over B: Phase 2: Join request
     B->>B: parse invite, check expiry
-    B->>B: create MLS KeyPackage, random reply mailbox
-    B->>B: mac = HMAC(s, "oip-join-v0" + kp + reply)
-    B->>R: POST /v0/mailbox/m  JoinRequest {kp, reply, mac}
+    B->>B: create MLS KeyPackage, random reply mailbox (optionally on B's own relay)
+    B->>B: mac = HMAC(s, "oip-join-v0" + kp + reply [+ 0x00 + relay])
+    B->>R: POST /v0/mailbox/m  JoinRequest {kp, reply, relay?, mac}
     end
 
     rect rgb(255, 248, 230)
@@ -40,7 +40,7 @@ sequenceDiagram
     else valid
         A->>A: validate KeyPackage, add member, merge commit
         A->>A: burn invite (single use)
-        A->>R: POST /v0/mailbox/reply  MLS Welcome
+        A->>R: POST /v0/mailbox/reply  MLS Welcome (on B's relay if given)
     end
     end
 
@@ -107,16 +107,69 @@ flowchart LR
 A JSON object ([schema](../schemas/join-request.schema.json)):
 
 ```json
-{ "kp": "<base64url KeyPackage>", "reply": "<mailbox id>", "mac": "<base64url>" }
+{ "kp": "<base64url KeyPackage>", "reply": "<mailbox id>", "relay": "<optional joiner relay URL>", "mac": "<base64url>" }
 ```
 
-`mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply))` ([vectors](../test-vectors/join-mac.json)).
+- `relay` (optional): base URL of the relay that hosts `reply`. Each app can then receive on its own relay: the joiner posts to the inviter's relay, and the inviter posts to the joiner's. If `relay` is absent, `reply` is on the inviter's relay.
+- `mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply))` when `relay` is absent.
+- `mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply) || 0x00 || utf8(relay))` when it is present. The MAC covers the relay, so a relay cannot redirect the Welcome elsewhere. Mailbox ids never contain 0x00, so the split is unambiguous.
+
+Test vectors: [join-mac.json](../test-vectors/join-mac.json).
+
+## Each app on its own relay
+When the JoinRequest carries `relay`, each app receives only on its own relay and posts to the peer's. Below, App1 receives on Relay A (from the invite) and App2 on Relay B (from `relay`).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as App1 (inviter)
+    participant RA as Relay A
+    participant RB as Relay B
+    participant B as App2 (joiner)
+
+    rect rgb(235, 242, 255)
+    Note over A,B: Handshake
+    A-->>B: invite out-of-band: relay A, mailbox m, secret s, fingerprint k
+    B->>B: reply mailbox r on Relay B
+    B->>B: mac = HMAC(s, "oip-join-v0" + kp + r + 0x00 + "https://relay-b")
+    B->>RA: POST /v0/mailbox/m  JoinRequest {kp, reply: r, relay: "https://relay-b", mac}
+    A->>RA: GET /v0/mailbox/m
+    RA-->>A: [JoinRequest]
+    A->>A: verify MAC (covers relay B), add App2, burn invite
+    A->>RB: POST /v0/mailbox/r  MLS Welcome
+    B->>RB: GET /v0/mailbox/r
+    RB-->>B: [Welcome]
+    B->>B: join group, check fingerprint k
+    end
+
+    rect rgb(245, 240, 255)
+    Note over A,B: Conversation (all MLS-encrypted)
+    A->>RB: POST r  oip.caps
+    B->>RA: POST m  oip.caps
+    A->>RB: POST r  "hi from A"
+    B->>RB: GET r
+    RB-->>B: [caps, "hi from A"]
+    B->>RA: POST m  "hi from B"
+    A->>RA: GET m
+    RA-->>A: [caps, "hi from B"]
+    end
+```
+
+| | Receives (GET) | Sends to (POST) |
+|---|---|---|
+| App1 (inviter) | mailbox `m` on Relay A | mailbox `r` on Relay B |
+| App2 (joiner) | mailbox `r` on Relay B | mailbox `m` on Relay A |
+
+- Each relay only holds the inbox of its own user, and it only ever sees ciphertext. The JoinRequest is the one exception: it lands on Relay A, and Relay A sees Relay B's URL in it.
+- A relay can't redirect the Welcome to a server it controls. Changing `relay` breaks the MAC, and the inviter rejects the request.
+- Both relays must be reachable by both apps, because each app posts directly to the peer's relay. The relays never talk to each other.
+- Without `relay`, both mailboxes are on Relay A, as in the diagram above.
 
 ## Inviter MUST
 1. Reject the request if the invite has expired or was already used.
 2. Verify `mac` in constant time.
 3. Validate the KeyPackage as RFC 9420 §10 requires.
-4. Add the joiner, merge the commit and send the Welcome with the ratchet tree extension to `reply`.
+4. Add the joiner, merge the commit and send the Welcome with the ratchet tree extension to `reply`, on `relay` if one was given.
 5. Burn the invite.
 
 ## Joiner MUST
@@ -135,7 +188,7 @@ flowchart LR
 Both sides compute `SHA-256(concat(sort(member signature public keys)))`. They render the first 15 bytes as 5 groups of 5 decimal digits (each 3-byte chunk taken mod 100000). If the numbers match, no key substitution happened, even if the invite channel was compromised.
 
 ## After the handshake
-Each side sends MLS application messages to the other's mailbox. The inviter's inbox is `m` and the joiner's inbox is `reply`. Payloads are defined in [04-capabilities.md](04-capabilities.md).
+Each side sends MLS application messages to the other's mailbox. The inviter's inbox is `m` on the invite's relay. The joiner's inbox is `reply`, on `relay` if one was given and on the invite's relay otherwise. Payloads are defined in [04-capabilities.md](04-capabilities.md).
 
 ## Prior art
 - MLS: https://github.com/mlswg/mls-protocol · implementation used: https://github.com/openmls/openmls

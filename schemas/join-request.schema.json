@@ -7,7 +7,8 @@
   "additionalProperties": false,
   "properties": {
     "kp": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "TLS-serialized MLS KeyPackage (RFC 9420 §10), base64url no padding" },
-    "reply": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,64}$", "description": "Joiner's mailbox id on the same relay" },
+    "reply": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,64}$", "description": "Joiner's mailbox id, on `relay` if present, else on the inviter's relay" },
+    "relay": { "type": "string", "pattern": "^https?://[^\\u0000]+$", "description": "Optional base URL of the joiner's relay; covered by the MAC" },
     "mac": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "HMAC-SHA256, base64url no padding" }
   }
 }

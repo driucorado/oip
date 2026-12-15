@@ -17,6 +17,9 @@ cd reference
 cargo run -p oip -- relay                 # terminal 1
 cargo run -p oip -- invite --name app1    # terminal 2: prints QR + oip://invite?... link
 cargo run -p oip -- join 'oip://invite?...' --name app2   # terminal 3, then type messages
+# Each app on its own relay: start a second relay and join with --relay
+cargo run -p oip -- relay --listen 127.0.0.1:8788
+cargo run -p oip -- join 'oip://invite?...' --name app2 --relay http://127.0.0.1:8788
 ```
 
 ## What's in this repo
