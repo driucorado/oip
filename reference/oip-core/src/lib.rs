@@ -88,18 +88,33 @@ impl Invite {
 pub struct JoinRequest {
     /// TLS-serialized MLS KeyPackage, base64url.
     pub kp: String,
-    /// Joiner's mailbox id (same relay) where the Welcome and later messages go.
+    /// Joiner's mailbox id where the Welcome and later messages go.
     pub reply: String,
-    /// HMAC-SHA256(secret, label || kp || reply), base64url.
+    /// Base URL of the relay hosting `reply`. Absent: the inviter's relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// HMAC-SHA256(secret, label || kp || reply [|| 0x00 || relay]), base64url.
     pub mac: String,
 }
 
-fn join_mac(secret: &[u8; 32], kp: &[u8], reply: &str) -> Hmac<Sha256> {
+fn join_mac(secret: &[u8; 32], kp: &[u8], reply: &str, relay: Option<&str>) -> Hmac<Sha256> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("any key length");
     mac.update(JOIN_MAC_LABEL);
     mac.update(kp);
     mac.update(reply.as_bytes());
+    // The 0x00 separator keeps (reply, relay) splits unambiguous; mailbox ids never contain it.
+    if let Some(relay) = relay {
+        mac.update(&[0]);
+        mac.update(relay.as_bytes());
+    }
     mac
+}
+
+/// A reusable endpoint identity: name + signature key pair. Holds a private key.
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    name: String,
+    signer: SignatureKeyPair,
 }
 
 /// On-disk form of a [`Party`]: MLS storage map plus the ids needed to reopen it. All bytes base64url.
@@ -124,8 +139,25 @@ pub struct Party {
 
 impl Party {
     pub fn new(name: &str) -> Result<Self> {
+        Self::with_signer(name, SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())?)
+    }
+
+    /// Export this endpoint's name and signing key, to start later conversations as the same identity.
+    /// The blob holds the private key: store it encrypted at rest.
+    pub fn export_identity(&self) -> Result<Vec<u8>> {
+        let name = String::from_utf8(BasicCredential::try_from(self.credential.credential.clone())?.identity().to_vec())?;
+        Ok(serde_json::to_vec(&serde_json::json!({ "name": name, "signer": &self.signer }))?)
+    }
+
+    /// A fresh endpoint (no group, no invite) with an identity from [`Party::export_identity`]:
+    /// same key, same fingerprint, in every conversation.
+    pub fn from_identity(bytes: &[u8]) -> Result<Self> {
+        let id: Identity = serde_json::from_slice(bytes)?;
+        Self::with_signer(&id.name, id.signer)
+    }
+
+    fn with_signer(name: &str, signer: SignatureKeyPair) -> Result<Self> {
         let provider = OpenMlsRustCrypto::default();
-        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())?;
         signer.store(provider.storage())?;
         let credential = CredentialWithKey {
             credential: BasicCredential::new(name.as_bytes().to_vec()).into(),
@@ -161,28 +193,39 @@ impl Party {
         })
     }
 
+    /// SHA-256 of the other member's signature key, once connected: stable across chats when the
+    /// peer reuses its identity, so an app can recognise "the same person as before".
+    pub fn peer_fingerprint(&self) -> Option<[u8; 32]> {
+        let mine = self.signer.to_public_vec();
+        let group = self.group.as_ref()?;
+        group.members().find(|m| m.signature_key != mine).map(|m| Sha256::digest(&m.signature_key).into())
+    }
+
     /// Joiner: build the join request for `invite`. Returns (request JSON bytes, reply mailbox).
-    pub fn make_join(&self, invite: &Invite) -> Result<(Vec<u8>, String)> {
+    /// `reply_relay`: the joiner's own relay, if it is not the inviter's.
+    pub fn make_join(&self, invite: &Invite, reply_relay: Option<&str>) -> Result<(Vec<u8>, String)> {
         let kp = KeyPackage::builder()
             .build(CIPHERSUITE, &self.provider, &self.signer, self.credential.clone())?
             .key_package()
             .tls_serialize_detached()?;
         let reply = self.random_id()?;
-        let mac = join_mac(&invite.secret, &kp, &reply).finalize().into_bytes();
-        let req = JoinRequest { kp: B64.encode(&kp), reply: reply.clone(), mac: B64.encode(mac) };
+        let mac = join_mac(&invite.secret, &kp, &reply, reply_relay).finalize().into_bytes();
+        let relay = reply_relay.map(str::to_string);
+        let req = JoinRequest { kp: B64.encode(&kp), reply: reply.clone(), relay, mac: B64.encode(mac) };
         Ok((serde_json::to_vec(&req)?, reply))
     }
 
-    /// Inviter: verify a join request, add the joiner. Returns (Welcome bytes, joiner's mailbox).
+    /// Inviter: verify a join request, add the joiner.
+    /// Returns (Welcome bytes, joiner's mailbox, joiner's relay or `None` for the inviter's own).
     /// The invite is consumed: a second join attempt fails.
-    pub fn accept_join(&mut self, request: &[u8]) -> Result<(Vec<u8>, String)> {
+    pub fn accept_join(&mut self, request: &[u8]) -> Result<(Vec<u8>, String, Option<String>)> {
         let (secret, expires) = self.pending_invite.ok_or_else(|| err("no open invite"))?;
         if expires < now() {
             return Err(err("invite expired"));
         }
         let req: JoinRequest = serde_json::from_slice(request)?;
         let kp_bytes = b64d(&req.kp)?;
-        join_mac(&secret, &kp_bytes, &req.reply)
+        join_mac(&secret, &kp_bytes, &req.reply, req.relay.as_deref())
             .verify_slice(&b64d(&req.mac)?)
             .map_err(|_| err("join request MAC invalid"))?;
         let kp = KeyPackageIn::tls_deserialize_exact_bytes(&kp_bytes)?
@@ -191,7 +234,7 @@ impl Party {
         let (_commit, welcome, _info) = group.add_members(&self.provider, &self.signer, &[kp])?;
         group.merge_pending_commit(&self.provider)?;
         self.pending_invite = None;
-        Ok((welcome.to_bytes()?, req.reply))
+        Ok((welcome.to_bytes()?, req.reply, req.relay))
     }
 
     /// Joiner: process the Welcome and check the inviter's key matches the invite fingerprint.
@@ -302,8 +345,8 @@ mod tests {
         let invite = alice.create_invite("http://relay.example", "mbx1", 600).unwrap();
         let parsed = Invite::parse(&invite.to_uri()).unwrap();
         assert_eq!(parsed, invite);
-        let (req, _reply) = bob.make_join(&parsed).unwrap();
-        let (welcome, _) = alice.accept_join(&req).unwrap();
+        let (req, _reply) = bob.make_join(&parsed, None).unwrap();
+        let (welcome, _, _) = alice.accept_join(&req).unwrap();
         bob.process_welcome(&parsed, &welcome).unwrap();
         (alice, bob, parsed)
     }
@@ -333,19 +376,59 @@ mod tests {
         let invite = carol.create_invite("http://r", "m", 600).unwrap();
         let mut carol = Party::load(&carol.save().unwrap()).unwrap();
         let mut dave = Party::new("dave").unwrap();
-        let (req, _) = dave.make_join(&invite).unwrap();
-        let (welcome, _) = carol.accept_join(&req).unwrap();
+        let (req, _) = dave.make_join(&invite, None).unwrap();
+        let (welcome, _, _) = carol.accept_join(&req).unwrap();
         dave.process_welcome(&invite, &welcome).unwrap();
         assert_eq!(carol.fingerprint(), invite.fingerprint);
+    }
+
+    #[test]
+    fn joiner_relay_is_carried_and_authenticated() {
+        let mut alice = Party::new("a").unwrap();
+        let invite = alice.create_invite("http://relay-a", "m", 600).unwrap();
+        let mut bob = Party::new("b").unwrap();
+        let (req, reply) = bob.make_join(&invite, Some("http://relay-b")).unwrap();
+        // A relay rewriting where the Welcome goes breaks the MAC.
+        let mut forged: JoinRequest = serde_json::from_slice(&req).unwrap();
+        forged.relay = Some("http://evil".into());
+        assert!(alice.accept_join(&serde_json::to_vec(&forged).unwrap()).is_err());
+        forged.relay = None;
+        assert!(alice.accept_join(&serde_json::to_vec(&forged).unwrap()).is_err());
+        let (welcome, got_reply, got_relay) = alice.accept_join(&req).unwrap();
+        assert_eq!((got_reply, got_relay.as_deref()), (reply, Some("http://relay-b")));
+        bob.process_welcome(&invite, &welcome).unwrap();
+    }
+
+    #[test]
+    fn identity_is_reusable_and_peer_fingerprint_matches() {
+        let alice = Party::new("alice").unwrap();
+        let id = alice.export_identity().unwrap();
+        let (mut a1, mut a2) = (Party::from_identity(&id).unwrap(), Party::from_identity(&id).unwrap());
+        assert_eq!(a1.fingerprint(), alice.fingerprint());
+        assert_eq!(a2.fingerprint(), alice.fingerprint());
+        // Two separate chats from the same identity: both peers see the same fingerprint.
+        for (a, peer_name) in [(&mut a1, "bob"), (&mut a2, "carol")] {
+            let invite = a.create_invite("http://r", "m", 600).unwrap();
+            let mut peer = Party::new(peer_name).unwrap();
+            assert_eq!(a.peer_fingerprint(), None);
+            let (req, _) = peer.make_join(&invite, None).unwrap();
+            let (welcome, _, _) = a.accept_join(&req).unwrap();
+            peer.process_welcome(&invite, &welcome).unwrap();
+            assert_eq!(peer.peer_fingerprint(), Some(alice.fingerprint()));
+            assert_eq!(a.peer_fingerprint(), Some(peer.fingerprint()));
+            let ct = a.encrypt(b"same me").unwrap();
+            assert_eq!(peer.decrypt(&ct).unwrap().unwrap(), b"same me");
+        }
+        assert_ne!(Party::new("alice").unwrap().fingerprint(), alice.fingerprint(), "a new Party is anonymous");
     }
 
     #[test]
     fn invite_is_single_use() {
         let mut alice = Party::new("a").unwrap();
         let invite = alice.create_invite("http://r", "m", 600).unwrap();
-        let (req, _) = Party::new("b").unwrap().make_join(&invite).unwrap();
+        let (req, _) = Party::new("b").unwrap().make_join(&invite, None).unwrap();
         alice.accept_join(&req).unwrap();
-        let (req2, _) = Party::new("c").unwrap().make_join(&invite).unwrap();
+        let (req2, _) = Party::new("c").unwrap().make_join(&invite, None).unwrap();
         assert!(alice.accept_join(&req2).is_err());
     }
 
@@ -354,7 +437,7 @@ mod tests {
         let mut alice = Party::new("a").unwrap();
         let mut invite = alice.create_invite("http://r", "m", 600).unwrap();
         invite.secret[0] ^= 1;
-        let (req, _) = Party::new("mallory").unwrap().make_join(&invite).unwrap();
+        let (req, _) = Party::new("mallory").unwrap().make_join(&invite, None).unwrap();
         assert!(alice.accept_join(&req).is_err());
     }
 
@@ -367,8 +450,8 @@ mod tests {
         mallory.create_invite("http://r", "m", 600).unwrap();
         mallory.pending_invite = Some((invite.secret, invite.expires));
         let mut bob = Party::new("b").unwrap();
-        let (req, _) = bob.make_join(&invite).unwrap();
-        let (welcome, _) = mallory.accept_join(&req).unwrap();
+        let (req, _) = bob.make_join(&invite, None).unwrap();
+        let (welcome, _, _) = mallory.accept_join(&req).unwrap();
         assert!(bob.process_welcome(&invite, &welcome).is_err());
     }
 
@@ -415,7 +498,8 @@ mod tests {
         for case in vectors("join-mac.json")["vectors"].as_array().unwrap() {
             let f = |k: &str| b64d(case[k].as_str().unwrap()).unwrap();
             let secret = arr32(f("secret")).unwrap();
-            let mac = join_mac(&secret, &f("kp"), case["reply"].as_str().unwrap()).finalize().into_bytes();
+            let relay = case["relay"].as_str();
+            let mac = join_mac(&secret, &f("kp"), case["reply"].as_str().unwrap(), relay).finalize().into_bytes();
             assert_eq!(mac.as_slice(), f("mac").as_slice());
         }
     }

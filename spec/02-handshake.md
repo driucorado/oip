@@ -26,9 +26,9 @@ sequenceDiagram
     rect rgb(240, 255, 240)
     Note over B: Phase 2: Join request
     B->>B: parse invite, check expiry
-    B->>B: create MLS KeyPackage, random reply mailbox
-    B->>B: mac = HMAC(s, "oip-join-v0" + kp + reply)
-    B->>R: POST /v0/mailbox/m  JoinRequest {kp, reply, mac}
+    B->>B: create MLS KeyPackage, random reply mailbox (optionally on B's own relay)
+    B->>B: mac = HMAC(s, "oip-join-v0" + kp + reply [+ 0x00 + relay])
+    B->>R: POST /v0/mailbox/m  JoinRequest {kp, reply, relay?, mac}
     end
 
     rect rgb(255, 248, 230)
@@ -40,7 +40,7 @@ sequenceDiagram
     else valid
         A->>A: validate KeyPackage, add member, merge commit
         A->>A: burn invite (single use)
-        A->>R: POST /v0/mailbox/reply  MLS Welcome
+        A->>R: POST /v0/mailbox/reply  MLS Welcome (on B's relay if given)
     end
     end
 
@@ -107,16 +107,20 @@ flowchart LR
 A JSON object ([schema](../schemas/join-request.schema.json)):
 
 ```json
-{ "kp": "<base64url KeyPackage>", "reply": "<mailbox id>", "mac": "<base64url>" }
+{ "kp": "<base64url KeyPackage>", "reply": "<mailbox id>", "relay": "<optional joiner relay URL>", "mac": "<base64url>" }
 ```
 
-`mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply))` ([vectors](../test-vectors/join-mac.json)).
+- `relay` (optional): base URL of the relay that hosts `reply`. Each app can then receive on its own relay: the joiner posts to the inviter's relay, and the inviter posts to the joiner's. If `relay` is absent, `reply` is on the inviter's relay.
+- `mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply))` when `relay` is absent.
+- `mac = HMAC-SHA256(secret, "oip-join-v0" || kp_bytes || utf8(reply) || 0x00 || utf8(relay))` when it is present. The MAC covers the relay, so a relay cannot redirect the Welcome elsewhere. Mailbox ids never contain 0x00, so the split is unambiguous.
+
+Test vectors: [join-mac.json](../test-vectors/join-mac.json).
 
 ## Inviter MUST
 1. Reject the request if the invite has expired or was already used.
 2. Verify `mac` in constant time.
 3. Validate the KeyPackage as RFC 9420 §10 requires.
-4. Add the joiner, merge the commit and send the Welcome with the ratchet tree extension to `reply`.
+4. Add the joiner, merge the commit and send the Welcome with the ratchet tree extension to `reply`, on `relay` if one was given.
 5. Burn the invite.
 
 ## Joiner MUST
@@ -135,7 +139,7 @@ flowchart LR
 Both sides compute `SHA-256(concat(sort(member signature public keys)))`. They render the first 15 bytes as 5 groups of 5 decimal digits (each 3-byte chunk taken mod 100000). If the numbers match, no key substitution happened, even if the invite channel was compromised.
 
 ## After the handshake
-Each side sends MLS application messages to the other's mailbox. The inviter's inbox is `m` and the joiner's inbox is `reply`. Payloads are defined in [04-capabilities.md](04-capabilities.md).
+Each side sends MLS application messages to the other's mailbox. The inviter's inbox is `m` on the invite's relay. The joiner's inbox is `reply`, on `relay` if one was given and on the invite's relay otherwise. Payloads are defined in [04-capabilities.md](04-capabilities.md).
 
 ## Prior art
 - MLS: https://github.com/mlswg/mls-protocol · implementation used: https://github.com/openmls/openmls

@@ -25,7 +25,12 @@ enum Cmd {
         #[arg(long, default_value_t = 600)] ttl: u64,
     },
     /// Redeem an invite link, then chat over stdin/stdout.
-    Join { uri: String, #[arg(long, default_value = "app2")] name: String },
+    Join {
+        uri: String,
+        #[arg(long, default_value = "app2")] name: String,
+        /// Your own relay for receiving. Default: the inviter's relay.
+        #[arg(long)] relay: Option<String>,
+    },
 }
 
 /// Content types this app understands; sent to the peer as `oip.caps`.
@@ -46,23 +51,26 @@ async fn main() -> Result<()> {
             let peer = 'wait: loop {
                 for req in mb.fetch(&mailbox).await? {
                     match me.accept_join(&req) {
-                        Ok((welcome, reply)) => {
-                            mb.post(&reply, welcome).await?;
-                            break 'wait reply;
+                        Ok((welcome, reply, reply_relay)) => {
+                            let out = Mailbox::new(reply_relay.as_deref().unwrap_or(&relay));
+                            out.post(&reply, welcome).await?;
+                            break 'wait (reply, out);
                         }
                         Err(e) => eprintln!("rejected join request: {e}"),
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             };
-            chat(me, mb, &name, &mailbox, &peer, vec![]).await
+            let (peer, out) = peer;
+            chat(me, mb, out, &name, &mailbox, &peer, vec![]).await
         }
-        Cmd::Join { uri, name } => {
+        Cmd::Join { uri, name, relay } => {
             let invite = Invite::parse(&uri)?;
             let mut me = Party::new(&name)?;
-            let (req, reply) = me.make_join(&invite)?;
-            let mb = Mailbox::new(&invite.relay);
-            mb.post(&invite.mailbox, req).await?;
+            let (req, reply) = me.make_join(&invite, relay.as_deref())?;
+            let out = Mailbox::new(&invite.relay);
+            out.post(&invite.mailbox, req).await?;
+            let mb = Mailbox::new(relay.as_deref().unwrap_or(&invite.relay));
             // The Welcome may arrive together with the peer's first messages: keep them.
             let mut items = loop {
                 let items = mb.fetch(&reply).await?;
@@ -73,18 +81,19 @@ async fn main() -> Result<()> {
             };
             let welcome = items.remove(0);
             me.process_welcome(&invite, &welcome)?;
-            chat(me, mb, &name, &reply, &invite.mailbox, items).await
+            chat(me, mb, out, &name, &reply, &invite.mailbox, items).await
         }
     }
 }
 
-async fn chat(mut me: Party, mb: Mailbox, name: &str, inbox: &str, peer: &str, backlog: Vec<Vec<u8>>) -> Result<()> {
+/// `mb` is our own relay (we fetch `inbox` there); `out` is the peer's relay (we post to `peer` there).
+async fn chat(mut me: Party, mb: Mailbox, out: Mailbox, name: &str, inbox: &str, peer: &str, backlog: Vec<Vec<u8>>) -> Result<()> {
     println!("connected. safety number: {}  (compare with your peer)", me.safety_number()?);
     for ct in backlog {
         show(&mut me, &ct)?;
     }
     let caps = json!({"type": "oip.caps", "app": name, "caps": CAPS});
-    mb.post(peer, me.encrypt(caps.to_string().as_bytes())?).await?;
+    out.post(peer, me.encrypt(caps.to_string().as_bytes())?).await?;
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -95,7 +104,7 @@ async fn chat(mut me: Party, mb: Mailbox, name: &str, inbox: &str, peer: &str, b
             line = lines.next_line(), if stdin_open => match line? {
                 Some(text) => {
                     let msg = json!({"type": "text/plain", "body": text});
-                    mb.post(peer, me.encrypt(msg.to_string().as_bytes())?).await?;
+                    out.post(peer, me.encrypt(msg.to_string().as_bytes())?).await?;
                 }
                 None => stdin_open = false,
             },

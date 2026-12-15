@@ -1,11 +1,18 @@
 {
-  "description": "OIP v0 join request MAC: HMAC-SHA256(secret, \"oip-join-v0\" || kp_bytes || utf8(reply)). Byte fields are base64url without padding.",
+  "description": "OIP v0 join request MAC: HMAC-SHA256(secret, \"oip-join-v0\" || kp_bytes || utf8(reply) [|| 0x00 || utf8(relay)]). The relay part is present only when the JoinRequest has a relay. Byte fields are base64url without padding.",
   "vectors": [
     {
       "secret": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
       "kp": "AAECAw",
       "reply": "cmVwbHktbWFpbGJveA",
       "mac": "XPadyxbkgu1bp5UAqXzc7oIPpU5d3JcE0AKaWeQF1lg"
+    },
+    {
+      "secret": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      "kp": "AAECAw",
+      "reply": "cmVwbHktbWFpbGJveA",
+      "mac": "2UUZCpllja5hpTRWreueVL6_zUJuk897DZt5joIj0s4",
+      "relay": "https://relay-b.example"
     }
   ]
 }
