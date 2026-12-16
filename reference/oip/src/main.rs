@@ -1,9 +1,16 @@
 //! `oip` reference CLI: a dumb mailbox relay plus two "apps" that connect via an invite.
-use axum::{Router, body::Bytes, extract::{Path, State}, routing::get};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post},
+};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use clap::{Parser, Subcommand};
 use oip_core::{Invite, Party, Result};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -150,24 +157,239 @@ impl Mailbox {
     }
 }
 
-type Store = Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>;
+/// One relay for both API versions: v0 drains, v1 keeps items until acked (spec/03, OIP-0001).
+// shortcut: in-memory, no TTL janitor, no auth on mailbox ids (unguessable 128-bit randoms);
+// a persistent relay must add both before running in public.
+#[derive(Default)]
+struct Relay {
+    next_seq: Mutex<u64>,
+    mailboxes: Mutex<HashMap<String, Mbx>>,
+}
 
-// shortcut: in-memory, no auth on mailbox ids (they are unguessable 128-bit randoms), no quotas;
-// add persistence + per-mailbox limits before running a public relay.
-async fn relay(listen: &str) -> Result<()> {
-    let app = Router::new()
+#[derive(Default)]
+struct Mbx {
+    items: Vec<Item>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+struct Item {
+    seq: u64,
+    hash: [u8; 32],
+    data: Vec<u8>,
+}
+
+type Store = Arc<Relay>;
+
+const MAX_ITEM: usize = 64 * 1024;
+const MAX_ITEMS: usize = 1000;
+const MAX_WAIT_SECS: u64 = 30;
+
+fn app() -> Router {
+    Router::new()
         .route("/v0/mailbox/{id}", get(drain).post(push))
-        .with_state(Store::default());
+        .route("/v1/info", get(info))
+        .route("/v1/mailbox/{id}", get(fetch_v1).post(post_v1))
+        .route("/v1/mailbox/{id}/ack", post(ack_v1))
+        .with_state(Store::default())
+}
+
+async fn relay(listen: &str) -> Result<()> {
     println!("relay listening on http://{listen}");
-    axum::serve(tokio::net::TcpListener::bind(listen).await?, app).await?;
+    axum::serve(tokio::net::TcpListener::bind(listen).await?, app()).await?;
     Ok(())
 }
 
-async fn push(State(s): State<Store>, Path(id): Path<String>, body: Bytes) {
-    s.lock().unwrap().entry(id).or_default().push(body.to_vec());
+/// Store `data` once per mailbox (dedupe by SHA-256) and wake long-pollers. Returns its seq.
+fn store(s: &Relay, id: &str, data: Vec<u8>) -> std::result::Result<u64, StatusCode> {
+    if data.len() > MAX_ITEM {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let hash: [u8; 32] = Sha256::digest(&data).into();
+    let mut boxes = s.mailboxes.lock().unwrap();
+    let mbx = boxes.entry(id.to_string()).or_default();
+    if let Some(it) = mbx.items.iter().find(|it| it.hash == hash) {
+        return Ok(it.seq);
+    }
+    if mbx.items.len() >= MAX_ITEMS {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let seq = {
+        let mut n = s.next_seq.lock().unwrap();
+        *n += 1;
+        *n
+    };
+    mbx.items.push(Item { seq, hash, data });
+    mbx.notify.notify_waiters();
+    Ok(seq)
+}
+
+async fn push(State(s): State<Store>, Path(id): Path<String>, body: Bytes) -> StatusCode {
+    match store(&s, &id, body.to_vec()) {
+        Ok(_) => StatusCode::OK,
+        Err(code) => code,
+    }
 }
 
 async fn drain(State(s): State<Store>, Path(id): Path<String>) -> axum::Json<Vec<String>> {
-    let items = s.lock().unwrap().remove(&id).unwrap_or_default();
-    axum::Json(items.iter().map(|b| B64.encode(b)).collect())
+    let items = s.mailboxes.lock().unwrap().remove(&id).map(|m| m.items).unwrap_or_default();
+    axum::Json(items.iter().map(|it| B64.encode(&it.data)).collect())
+}
+
+async fn info() -> axum::Json<Value> {
+    axum::Json(json!({"versions": ["v0", "v1"], "max_item": MAX_ITEM, "max_items": MAX_ITEMS, "max_wait": MAX_WAIT_SECS}))
+}
+
+async fn post_v1(State(s): State<Store>, Path(id): Path<String>, body: Bytes) -> std::result::Result<axum::Json<Value>, StatusCode> {
+    Ok(axum::Json(json!({"seq": store(&s, &id, body.to_vec())?})))
+}
+
+#[derive(serde::Deserialize)]
+struct FetchQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn fetch_v1(State(s): State<Store>, Path(id): Path<String>, Query(q): Query<FetchQuery>) -> axum::Json<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(MAX_WAIT_SECS));
+    loop {
+        let notify = {
+            let mut boxes = s.mailboxes.lock().unwrap();
+            let mbx = boxes.entry(id.clone()).or_default();
+            let items: Vec<Value> = mbx
+                .items
+                .iter()
+                .filter(|it| it.seq > q.after)
+                .map(|it| json!({"seq": it.seq, "data": B64.encode(&it.data)}))
+                .collect();
+            if !items.is_empty() || tokio::time::Instant::now() >= deadline {
+                return axum::Json(json!({"items": items}));
+            }
+            mbx.notify.clone()
+        };
+        // Wake on a new POST or at the deadline, then look again.
+        let _ = tokio::time::timeout_at(deadline, notify.notified()).await;
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Ack {
+    upto: u64,
+}
+
+async fn ack_v1(State(s): State<Store>, Path(id): Path<String>, axum::Json(a): axum::Json<Ack>) -> StatusCode {
+    if let Some(mbx) = s.mailboxes.lock().unwrap().get_mut(&id) {
+        mbx.items.retain(|it| it.seq > a.upto);
+    }
+    StatusCode::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn serve() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app()).await.unwrap() });
+        url
+    }
+
+    async fn get_json(c: &reqwest::Client, url: String) -> Value {
+        c.get(url).send().await.unwrap().json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn v1_keeps_until_ack_and_dedupes() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let post = |b: &'static str| c.post(format!("{url}/v1/mailbox/m")).body(b).send();
+        let s1: Value = post("one").await.unwrap().json().await.unwrap();
+        let s2: Value = post("two").await.unwrap().json().await.unwrap();
+        let dup: Value = post("one").await.unwrap().json().await.unwrap();
+        assert_eq!(dup["seq"], s1["seq"], "same bytes stored once");
+        let got = get_json(&c, format!("{url}/v1/mailbox/m")).await;
+        assert_eq!(got["items"].as_array().unwrap().len(), 2);
+        let again = get_json(&c, format!("{url}/v1/mailbox/m")).await;
+        assert_eq!(again, got, "fetch does not remove");
+        let after = get_json(&c, format!("{url}/v1/mailbox/m?after={}", s1["seq"])).await;
+        assert_eq!(after["items"][0]["seq"], s2["seq"]);
+        c.post(format!("{url}/v1/mailbox/m/ack")).json(&json!({"upto": s1["seq"]})).send().await.unwrap();
+        let left = get_json(&c, format!("{url}/v1/mailbox/m")).await;
+        assert_eq!(left["items"].as_array().unwrap().len(), 1);
+        assert_eq!(left["items"][0]["data"], B64.encode("two"));
+    }
+
+    #[tokio::test]
+    async fn v1_long_poll_wakes_on_post() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let start = std::time::Instant::now();
+        let (c2, u2) = (c.clone(), format!("{url}/v1/mailbox/w?wait=10"));
+        let waiter = tokio::spawn(async move { get_json(&c2, u2).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c.post(format!("{url}/v1/mailbox/w")).body("hi").send().await.unwrap();
+        let got = waiter.await.unwrap();
+        assert_eq!(got["items"][0]["data"], B64.encode("hi"));
+        assert!(start.elapsed() < Duration::from_secs(5), "woke early, not at the deadline");
+    }
+
+    // Gap scenarios for OIP-0002 (proposals/0002-signed-mailbox-reads.md). They pass today and
+    // document the hole: a mailbox id is a bearer capability, and an invite link contains one.
+    // OIP-0002 flips the read/ack asserts: unsigned GET and ack must get 401.
+
+    #[tokio::test]
+    async fn gap_invite_link_holder_can_read_inviters_queue() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let mut alice = Party::new("alice").unwrap();
+        let invite = alice.create_invite(&url, "alice-inbox-from-the-qr", 600).unwrap();
+        // Bob joins normally; the join request sits in Alice's inbox.
+        let (req, _) = Party::new("bob").unwrap().make_join(&invite, None).unwrap();
+        c.post(format!("{url}/v1/mailbox/{}", invite.mailbox)).body(req).send().await.unwrap();
+        // Eve only saw the QR/SMS. Invite::parse gives her the mailbox id.
+        let eve_view = Invite::parse(&invite.to_uri()).unwrap();
+        let seen = get_json(&c, format!("{url}/v1/mailbox/{}", eve_view.mailbox)).await;
+        assert_eq!(seen["items"].as_array().unwrap().len(), 1, "OIP-0002 flips this: expect 401");
+    }
+
+    #[tokio::test]
+    async fn gap_invite_link_holder_can_ack_away_messages() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let inbox = "alice-inbox-from-the-qr";
+        let posted: Value = c.post(format!("{url}/v1/mailbox/{inbox}")).body("ciphertext from bob").send().await.unwrap().json().await.unwrap();
+        // Eve acks everything before Alice fetches: Bob's message is gone, nobody is told.
+        let ack = c.post(format!("{url}/v1/mailbox/{inbox}/ack")).json(&json!({"upto": posted["seq"]})).send().await.unwrap();
+        assert_eq!(ack.status(), StatusCode::OK, "OIP-0002 flips this: expect 401");
+        let alice_sees = get_json(&c, format!("{url}/v1/mailbox/{inbox}")).await;
+        assert!(alice_sees["items"].as_array().unwrap().is_empty(), "Alice lost the message");
+    }
+
+    #[tokio::test]
+    async fn gap_v0_drain_needs_only_the_id() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        c.post(format!("{url}/v0/mailbox/leaked-id")).body("ciphertext").send().await.unwrap();
+        let stolen: Vec<String> = c.get(format!("{url}/v0/mailbox/leaked-id")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(stolen.len(), 1, "OIP-0002: relays may disable v0 to close this");
+    }
+
+    #[tokio::test]
+    async fn posting_stays_open() {
+        // Stays true after OIP-0002: the peer must be able to post without the inbox key.
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let r = c.post(format!("{url}/v1/mailbox/anyone")).body("hi").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn limits_and_v0_compat() {
+        let (url, c) = (serve().await, reqwest::Client::new());
+        let big = c.post(format!("{url}/v1/mailbox/b")).body(vec![0u8; MAX_ITEM + 1]).send().await.unwrap();
+        assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        c.post(format!("{url}/v0/mailbox/x")).body("v0 post").send().await.unwrap();
+        let v1 = get_json(&c, format!("{url}/v1/mailbox/x")).await;
+        assert_eq!(v1["items"][0]["data"], B64.encode("v0 post"), "v0 and v1 share mailboxes");
+        let v0: Vec<String> = c.get(format!("{url}/v0/mailbox/x")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(v0, vec![B64.encode("v0 post")]);
+        let empty = get_json(&c, format!("{url}/v1/mailbox/x")).await;
+        assert!(empty["items"].as_array().unwrap().is_empty(), "v0 GET drains");
+    }
 }
