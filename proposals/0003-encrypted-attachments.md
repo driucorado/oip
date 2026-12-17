@@ -1,4 +1,4 @@
-# OIP-0003: Encrypted attachments (photos, view-once, stories)
+# OIP-0003: Encrypted attachments (photos, short videos, view-once, stories)
 
 - **Author(s):** @driucorado
 - **Status:** Draft
@@ -15,7 +15,7 @@ delete the blob, or let its TTL remove it.
 ## Motivation
 A mailbox item is capped (64 KiB on the reference relay); a phone photo is 1–5 MB. Chunking
 photos through mailboxes wastes queue slots and makes each recipient download a copy. A blob
-store lets one upload serve many recipients (a story to every friend) and lets the viewer of a
+store lets one upload serve many recipients, carry short videos (a 30 s 720p clip is ~5–20 MB), (a story to every friend) and lets the viewer of a
 view-once photo delete it for everyone.
 
 ## Specification
@@ -44,9 +44,15 @@ view-once photo delete it for everyone.
 - An empty `key` means "already opened"; receivers never send one.
 
 ### Payload types (app level, `spec/04-capabilities.md` rules)
-Rooms uses `x-rooms.image` (`{"photo": {"file": <ref>, "w", "h", "thumb", "once"}}`) and
-`x-rooms.story` (`{"photo": …, "expires": <unix secs>}`); other apps may define their own types
-around the same reference object. Recommended semantics:
+Rooms uses:
+- `x-rooms.image`: `{"photo": {"file": <ref>, "w", "h", "thumb", "once", "secs": 0}}`
+- `x-rooms.video`: the same object with `"secs"` = length (≤ 60). The file is an MP4, `thumb` is
+  the poster frame. It's a separate type so that apps without video show "unsupported" instead
+  of failing to decode the file as an image.
+- `x-rooms.story`: `{"photo": …, "expires": <unix secs>}`. A video story has `secs > 0` and is
+  only shared with peers whose caps include `x-rooms.video`.
+
+Other apps may define their own types around the same reference object. Recommended semantics:
 - **View-once:** no `thumb`; the receiver decrypts once, then forgets the key (also on disk)
   and sends `DELETE`. The sender also forgets the key.
 - **Story:** uploaded once with `ttl=86400`, shared to each conversation. Each receiver
@@ -65,7 +71,9 @@ Senders SHOULD NOT share stories with peers whose `oip.caps` lack the story type
 - **View-once is a courtesy, not DRM.** A receiver can screenshot or photograph the screen; a
   modified client can keep the key. The guarantee is only that honest clients and the relay
   don't keep it.
-- Clients SHOULD re-encode images (dropping EXIF/GPS) before encrypting.
+- Clients SHOULD re-encode images and videos before encrypting, dropping EXIF/GPS and container
+  metadata (location, recording date, device).
+- Sizes leak roughly how long a video is; pad if that matters.
 
 ## Test vectors
 To add: one plaintext, key, nonce → ciphertext and hash.
