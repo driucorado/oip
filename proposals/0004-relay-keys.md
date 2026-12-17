@@ -78,6 +78,25 @@ invite's pin wins (it came out of band) and the client SHOULD warn.
 The Welcome and anything sent before the joiner's `oip.caps` arrives go to the joiner's relay
 unpinned. They are MLS ciphertext, so the exposure is availability only.
 
+### Key rotation
+A relay replaces its key by having the old key vouch for the new one.
+- A rotation link is `{"from": <old key>, "to": <new key>, "sig": <base64url Ed25519 by the old key>}`
+  over these bytes:
+  ```
+  "oip-relay-rotate-v1\n" || old public key(32) || new public key(32)
+  ```
+- `GET /v1/info` adds `"rotations": [link, …]`, oldest first. A relay MUST keep every link it has
+  ever published, because a client may have been offline through several rotations.
+- When a pinned relay's signature check fails, a client MAY follow the rotation chain:
+  1. Send `GET /v1/info` with a fresh `oip-nonce`.
+  2. Verify that response's `oip-relay-sig` with the `key` it announces. This proves the server
+     holds the new secret key, not just a copied chain.
+  3. Starting from the pinned key, repeatedly find the link whose `from` is the current key, and
+     verify its `sig` with that key, until reaching `key`.
+  4. If every step verifies, the client MUST replace the pin with `key` (and persist it), then retry
+     the request once. Otherwise the pin stays and the relay is treated as unavailable.
+- Clients SHOULD cap the chain length they follow (the reference uses 32).
+
 ## Backwards compatibility
 - Old clients don't send `oip-nonce`, so relays answer unsigned, as today.
 - New clients with old relays (no `key` in `/v1/info`) don't pin, and behave as today.
@@ -88,8 +107,12 @@ unpinned. They are MLS ciphertext, so the exposure is availability only.
 ## Security considerations
 - **Trust on first use.** Your own relay's key is read over the network once. Apps SHOULD show a
   short form of it ("6kps-Y-Kc") so it can be compared with the operator's.
-- **Key loss or rotation breaks pinned conversations.** Not addressed here. A future revision could
-  let a relay sign its successor key (`/v1/info` → `next_key` with a signature by the current key).
+- **Rotation proves continuity, not innocence.** Whoever holds a pinned key can rotate it, including a
+  thief. Rotation doesn't make a leaked key safe: the operator has to tell users to start new
+  conversations (a future revision could add revocation, for example a signed "dead key" statement
+  that clients refuse to rotate away from).
+- **Key loss without rotation** still breaks every conversation that pinned the key.
+- **Copied chains don't help an impostor:** step 2 requires a fresh signature by the new key.
 - **Replay.** Each response is bound to the client's fresh nonce and to the exact request path and
   query (including `after=` cursors), so recorded answers can't be replayed.
 - **Reverse proxies.** A proxy that rewrites the path breaks signatures. The signed path is the one
@@ -102,7 +125,7 @@ unpinned. They are MLS ciphertext, so the exposure is availability only.
   Reproducible, signed relay builds help operators verify what *they* run.
 
 ## Test vectors
-`test-vectors/relay-sig.json`: one signature from a fixed seed.
+`test-vectors/relay-sig.json`: one response signature and one rotation link, from fixed seeds.
 
 ## Implementation
 The reference implementation is in the Rooms app (relay, client and tests).
@@ -111,7 +134,10 @@ Its tests cover:
 - a server answering at a pinned address with the wrong key, which is refused, including a real
   blob that it holds;
 - an old chat and old relays, which keep working;
-- a malformed `rk`, which is rejected.
+- a malformed `rk`, which is rejected;
+- rotation over real HTTP: a chain of two links is followed and the new pin is kept, while a
+  server with a copied chain and the wrong key, or with a forged link, is refused;
+- two rotations while both phones were offline, after which both sides re-pin.
 
 ## Prior art
 - **Signal:** pins the TLS certificate for its own servers and uses SGX/SEV attestation for contact
