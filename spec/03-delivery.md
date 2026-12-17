@@ -37,11 +37,23 @@ sequenceDiagram
 
 Receivers MUST process **every** item in a response, not only the first. A Welcome and the peer's first messages often arrive together.
 
+## v1: acknowledged delivery
+Defined in [OIP-0001](../proposals/0001-acked-delivery.md). In v1 the relay keeps items until the receiver acks them, so a crash between fetching and saving loses nothing. Re-posting the same bytes is safe, and `wait` long-polls instead of looping.
+
+| Method | Path | Body / query | Response |
+|---|---|---|---|
+| `GET` | `/v1/info` | | `{"versions":["v0","v1"],"max_item":n,"max_items":n,"max_wait":s}` (404 means v0 only) |
+| `POST` | `/v1/mailbox/{id}` | raw bytes | `{"seq": n}`. Identical bytes posted again to the same mailbox are stored once and return the same `seq`. `413` if too large, `429` if the mailbox is full. |
+| `GET` | `/v1/mailbox/{id}?after=n&wait=s` | | `{"items":[{"seq","data"}]}`: items with `seq > after`, oldest first, **not removed**. Waits up to `wait` seconds for the first item. |
+| `POST` | `/v1/mailbox/{id}/ack` | `{"upto": n}` | `200`. Removes items with `seq <= n`. Idempotent. |
+
+Client loop: **fetch → process → save state (with the cursor) → ack**. Outgoing messages: **encrypt → save to outbox → post → drop from outbox**. v0 and v1 share mailboxes.
+
 ## Rules
-- Mailbox ids are capabilities. Whoever knows one can read it, so ids MUST carry at least 128 bits of randomness.
-- Relays SHOULD enforce size limits, quotas, TTLs and rate limits. The reference relay is in-memory and does none of this, so it is for demos only.
+- Mailbox ids are capabilities. Whoever knows one can read it (and, in v1, ack it away), so ids MUST carry at least 128 bits of randomness. Invite links contain the inviter's id. [OIP-0002](../proposals/0002-signed-mailbox-reads.md) (draft) makes reads require a per-mailbox signature.
+- Relays SHOULD enforce size limits, quotas, TTLs and rate limits. The reference relay is in-memory with only size and count limits, so it is for demos only.
 - Relays MUST serve over HTTPS in production.
-- Endpoints poll today. Push (WebSocket or SSE) is open for a [proposal](../proposals/).
+- v0 endpoints poll. v1 adds long-polling (`wait`). Push (WebSocket or SSE) is open for a [proposal](../proposals/).
 
 ## Relationship to MIMI
 MIMI defines provider-to-provider transport over mutually authenticated TLS. An OIP relay is the minimal piece a standalone app needs when it has no federation agreement with anyone. A provider that later joins MIMI federation can map an OIP 1:1 group onto a MIMI room.
