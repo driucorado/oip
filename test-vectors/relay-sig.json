@@ -1,0 +1,16 @@
+{
+  "description": "OIP-0004 relay response signature: Ed25519(sk, \"oip-relay-sig-v1\\n\" || nonce(16) || \"\\n\" || method || \"\\n\" || path || \"\\n\" || status(u16 BE) || SHA-256(body)). Byte fields are base64url without padding; seed is the 32-byte Ed25519 secret key seed.",
+  "vectors": [
+    {
+      "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQ",
+      "method": "GET",
+      "path": "/v1/mailbox/abc?after=0&wait=0",
+      "status": 200,
+      "body": "{\"items\":[]}",
+      "signed_bytes": "b2lwLXJlbGF5LXNpZy12MQoBAQEBAQEBAQEBAQEBAQEBCkdFVAovdjEvbWFpbGJveC9hYmM_YWZ0ZXI9MCZ3YWl0PTAKAMju9GdBrfw6n3YpTTt483pF8RMJKsnUTud8egOKiP8JoQ",
+      "signature": "lSaJFjkc8jSmBWDXSQKRGkXOToqcKpUBz4M9HJd-TSV1ltgJh58T5sa65QAFCPEPwgndTpuJIKVQGSDCtsPzCQ"
+    }
+  ]
+}
