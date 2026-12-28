@@ -1,0 +1,16 @@
+{
+  "description": "OIP-0007 invite card signature: Ed25519(sk, \"oip-card-v0\\n\" || r || \"\\n\" || m || \"\\n\" || k || \"\\n\" || e || \"\\n\" || c), every field exactly as it appears in the oip://invite link (r = base64url of the relay URL, k = base64url SHA-256 of pk, e = decimal Unix seconds, c = base64url card JSON). seed is the 32-byte Ed25519 secret key seed; all byte fields base64url without padding. Check: SHA-256(pk) == k, then the signature.",
+  "vectors": [
+    {
+      "seed": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+      "pk": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+      "relay": "https://relay.example",
+      "mailbox": "mbx1",
+      "k": "28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4",
+      "expires": 1767225600,
+      "c": "eyJuIjoiQW5hIiwiZSI6IvCfjLsifQ",
+      "signed_bytes": "b2lwLWNhcmQtdjAKYUhSMGNITTZMeTl5Wld4aGVTNWxlR0Z0Y0d4bAptYngxCjI4S1lKUnhSTWh0eVp1ZU5IQlVjSzJLdi1NdVZzcE1KYlRSakFZVkUtczQKMTc2NzIyNTYwMApleUp1SWpvaVFXNWhJaXdpWlNJNkl2Q2ZqTHNpZlE",
+      "cs": "eckrDsgYOf7mi85AGm3sChuR7twRZkObqEaPJ4MtA5N_NwpGLYWxHVeCNn6VQvCiONxc4czHVDvMWmYSqIUPAw"
+    }
+  ]
+}
