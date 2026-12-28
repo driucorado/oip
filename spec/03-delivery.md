@@ -55,6 +55,10 @@ Client loop: **fetch → process → save state (with the cursor) → ack**. Out
 - Relays MUST serve over HTTPS in production.
 - v0 endpoints poll. v1 adds long-polling (`wait`). Push (WebSocket or SSE) is open for a [proposal](../proposals/).
 
+## Groups
+Group chats ([OIP-0009](../proposals/0009-groups.md), draft) need no relay changes. The sender posts the
+same ciphertext to each member's mailbox ("fan-out"), and each post is an ordinary post as above.
+
 ## Relationship to MIMI
 MIMI defines provider-to-provider transport over mutually authenticated TLS. An OIP relay is the minimal piece a standalone app needs when it has no federation agreement with anyone. A provider that later joins MIMI federation can map an OIP 1:1 group onto a MIMI room.
 

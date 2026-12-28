@@ -2,6 +2,9 @@
 
 The handshake turns an invite into a two-member MLS group ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420)).
 
+> Groups of up to 16, where the creator adds more people to the same MLS group, are proposed in
+> [OIP-0009](../proposals/0009-groups.md) (draft). The two-member handshake below is unchanged by it.
+
 **Ciphersuite:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001). Endpoints MUST support it. Negotiating other suites is future work.
 
 ## The whole handshake
