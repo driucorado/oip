@@ -1,0 +1,25 @@
+{
+  "description": "OIP-0004 relay response signature: Ed25519(sk, \"oip-relay-sig-v1\\n\" || nonce(16) || \"\\n\" || method || \"\\n\" || path || \"\\n\" || status(u16 BE) || SHA-256(body)). Byte fields are base64url without padding; seed is the 32-byte Ed25519 secret key seed. Rotation links: Ed25519(old_sk, \"oip-relay-rotate-v1\\n\" || old_pk(32) || new_pk(32)).",
+  "vectors": [
+    {
+      "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "nonce": "AQEBAQEBAQEBAQEBAQEBAQ",
+      "method": "GET",
+      "path": "/v1/mailbox/abc?after=0&wait=0",
+      "status": 200,
+      "body": "{\"items\":[]}",
+      "signed_bytes": "b2lwLXJlbGF5LXNpZy12MQoBAQEBAQEBAQEBAQEBAQEBCkdFVAovdjEvbWFpbGJveC9hYmM_YWZ0ZXI9MCZ3YWl0PTAKAMju9GdBrfw6n3YpTTt483pF8RMJKsnUTud8egOKiP8JoQ",
+      "signature": "lSaJFjkc8jSmBWDXSQKRGkXOToqcKpUBz4M9HJd-TSV1ltgJh58T5sa65QAFCPEPwgndTpuJIKVQGSDCtsPzCQ"
+    }
+  ],
+  "rotations": [
+    {
+      "old_seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "new_seed": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+      "from": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "to": "E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o",
+      "sig": "mFL9OgxKoe4f8h4ZOfUC7WKG4wN0KmLjFMwNdw_17mTpE2wO2ZsTai1TYO-8eW8ZfE_I3i5pxzdnUOo2Sz8fDw"
+    }
+  ]
+}
