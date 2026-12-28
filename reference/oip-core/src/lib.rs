@@ -35,6 +35,10 @@ pub enum Decrypted {
     Commit { by: [u8; 32], added: Vec<[u8; 32]>, removed: Vec<[u8; 32]>, removed_me: bool },
     /// From an epoch we haven't reached: a commit is still on its way. Keep it and try again later.
     Later,
+    /// A commit from someone other than the `committer` we were told: **not applied**. Right after
+    /// a hand-over, the new applier's first commit can arrive before the hand-over itself does:
+    /// if `by` is an admin, keep the item and try again once the hand-over is in; otherwise drop it.
+    Unauthorized { by: [u8; 32] },
     /// Anything else (e.g. a proposal); nothing to show.
     Other,
 }
@@ -153,6 +157,8 @@ struct Snapshot {
     name: String,
     group: Option<String>,
     pending_invite: Option<(String, u64)>,
+    #[serde(default)]
+    group_invites: Vec<(String, u64)>,
 }
 
 /// One endpoint (app or agent): MLS identity plus, once connected, the 1:1 group.
@@ -163,7 +169,13 @@ pub struct Party {
     group: Option<MlsGroup>,
     /// Inviter side: the secret + expiry of the invite still open (single use).
     pending_invite: Option<([u8; 32], u64)>,
+    /// Applier side (OIP-0009): open invites into the existing group, its own or made by admins.
+    /// Each is single use. Kept apart from `pending_invite`, which two-person chats use as before.
+    group_invites: Vec<([u8; 32], u64)>,
 }
+
+/// Most group invites open at once (OIP-0009); the oldest goes first.
+pub const MAX_GROUP_INVITES: usize = 32;
 
 impl Party {
     pub fn new(name: &str) -> Result<Self> {
@@ -191,7 +203,7 @@ impl Party {
             credential: BasicCredential::new(name.as_bytes().to_vec()).into(),
             signature_key: signer.to_public_vec().into(),
         };
-        Ok(Party { provider, signer, credential, group: None, pending_invite: None })
+        Ok(Party { provider, signer, credential, group: None, pending_invite: None, group_invites: vec![] })
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -213,13 +225,41 @@ impl Party {
         self.open_invite(relay, mailbox, ttl_secs)
     }
 
-    /// Group creator (OIP-0009): an invite to the group we already have. Single use, like any invite.
+    /// Group applier (OIP-0009): an invite to the group we already have. Single use, like any
+    /// invite; several can be open at once.
     pub fn invite_to_group(&mut self, relay: &str, mailbox: &str, ttl_secs: u64) -> Result<Invite> {
+        let invite = self.invite_for_applier(relay, mailbox, ttl_secs)?;
+        self.add_group_invite(invite.secret, invite.expires);
+        Ok(invite)
+    }
+
+    /// Group admin (OIP-0009): an invite whose join request goes to the applier's mailbox
+    /// (`relay`, `mailbox`), pinned to *our* key, so the joiner checks we are in the group.
+    /// Send `secret` and `expires` to the applier (inside MLS) so it can accept the join; nothing
+    /// is stored here.
+    pub fn invite_for_applier(&self, relay: &str, mailbox: &str, ttl_secs: u64) -> Result<Invite> {
         let group = self.group.as_ref().ok_or_else(|| err("no group"))?;
         if group.members().count() >= MAX_MEMBERS {
             return Err(err("group is full"));
         }
-        self.open_invite(relay, mailbox, ttl_secs)
+        Ok(Invite {
+            relay: relay.to_string(),
+            mailbox: mailbox.to_string(),
+            secret: arr32(self.provider.rand().random_vec(32)?)?,
+            fingerprint: self.fingerprint(),
+            expires: now() + ttl_secs,
+        })
+    }
+
+    /// Group applier (OIP-0009): accept joins for an invite an admin made (its secret and expiry,
+    /// from the admin's request). Expired ones are dropped; past `MAX_GROUP_INVITES`, the oldest.
+    pub fn add_group_invite(&mut self, secret: [u8; 32], expires: u64) {
+        let t = now();
+        self.group_invites.retain(|(_, e)| *e >= t);
+        if self.group_invites.len() >= MAX_GROUP_INVITES {
+            self.group_invites.remove(0);
+        }
+        self.group_invites.push((secret, expires));
     }
 
     fn open_invite(&mut self, relay: &str, mailbox: &str, ttl_secs: u64) -> Result<Invite> {
@@ -270,15 +310,23 @@ impl Party {
     /// `accept_join` can drop it. Returns (Welcome, commit, joiner's mailbox, joiner's relay).
     #[allow(clippy::type_complexity)]
     pub fn accept_join_group(&mut self, request: &[u8]) -> Result<(Vec<u8>, Vec<u8>, String, Option<String>)> {
-        let (secret, expires) = self.pending_invite.ok_or_else(|| err("no open invite"))?;
-        if expires < now() {
-            return Err(err("invite expired"));
+        if self.pending_invite.is_none() && self.group_invites.is_empty() {
+            return Err(err("no open invite"));
         }
         let req: JoinRequest = serde_json::from_slice(request)?;
         let kp_bytes = b64d(&req.kp)?;
-        join_mac(&secret, &kp_bytes, &req.reply, req.relay.as_deref())
-            .verify_slice(&b64d(&req.mac)?)
-            .map_err(|_| err("join request MAC invalid"))?;
+        let mac = b64d(&req.mac)?;
+        let opens = |secret: &[u8; 32]| join_mac(secret, &kp_bytes, &req.reply, req.relay.as_deref()).verify_slice(&mac).is_ok();
+        // Which open invite is this for? The two-person one, or one of the group's.
+        let from_group = self.group_invites.iter().position(|(s, _)| opens(s));
+        let expires = match (self.pending_invite, from_group) {
+            (_, Some(i)) => self.group_invites[i].1,
+            (Some((s, e)), None) if opens(&s) => e,
+            _ => return Err(err("join request MAC invalid")),
+        };
+        if expires < now() {
+            return Err(err("invite expired"));
+        }
         let kp = KeyPackageIn::tls_deserialize_exact_bytes(&kp_bytes)?
             .validate(self.provider.crypto(), ProtocolVersion::Mls10)?;
         let group = self.group.as_mut().ok_or_else(|| err("no group"))?;
@@ -287,7 +335,10 @@ impl Party {
         }
         let (commit, welcome, _info) = group.add_members(&self.provider, &self.signer, &[kp])?;
         group.merge_pending_commit(&self.provider)?;
-        self.pending_invite = None;
+        match from_group {
+            Some(i) => _ = self.group_invites.remove(i),
+            None => self.pending_invite = None,
+        }
         Ok((welcome.to_bytes()?, commit.to_bytes()?, req.reply, req.relay))
     }
 
@@ -351,6 +402,7 @@ impl Party {
             name: B64.encode(BasicCredential::try_from(self.credential.credential.clone())?.identity()),
             group: self.group.as_ref().map(|g| B64.encode(g.group_id().as_slice())),
             pending_invite: self.pending_invite.map(|(s, e)| (B64.encode(s), e)),
+            group_invites: self.group_invites.iter().map(|(s, e)| (B64.encode(s), *e)).collect(),
         };
         Ok(serde_json::to_vec(&snap)?)
     }
@@ -383,7 +435,8 @@ impl Party {
             Some((s, e)) => Some((arr32(b64d(s)?)?, *e)),
             None => None,
         };
-        Ok(Party { provider, signer, credential, group, pending_invite })
+        let group_invites = snap.group_invites.iter().map(|(s, e)| Ok((arr32(b64d(s)?)?, *e))).collect::<Result<_>>()?;
+        Ok(Party { provider, signer, credential, group, pending_invite, group_invites })
     }
 
     /// Safety number both users can compare out-of-band (Signal-style). Same on both sides.
@@ -406,8 +459,9 @@ impl Party {
 
     /// Group-aware [`Party::decrypt`] (OIP-0009): says who sent a message, what a commit changed,
     /// and holds back items from a future epoch (`Later`) instead of failing on them.
-    /// `committer`: the only member allowed to change membership (the group's creator). A commit
-    /// from anyone else is refused *before* it is applied, so the group's keys can't fork.
+    /// `committer`: the only member allowed to change membership (the group's applier: its creator,
+    /// or whoever the creator handed over to). A commit from anyone else is returned as
+    /// `Unauthorized`, *without* being applied, so the group's keys can't fork.
     /// `None` accepts any member's commit (a two-person chat, where nobody else can commit).
     pub fn decrypt_from(&mut self, ciphertext: &[u8], committer: Option<&[u8; 32]>) -> Result<Decrypted> {
         let group = self.group.as_mut().ok_or_else(|| err("not connected"))?;
@@ -417,6 +471,13 @@ impl Party {
         if msg.epoch().as_u64() > group.epoch().as_u64() {
             return Ok(Decrypted::Later);
         }
+        // Decrypting uses up the message's one-time key. If this commit turns out to be from
+        // someone other than `committer`, put everything back, so it can be read again once a
+        // hand-over makes it valid. (The content type is in MLS's clear header.)
+        let backup = (committer.is_some() && msg.content_type() == ContentType::Commit)
+            .then(|| self.provider.storage().values.read().map(|v| v.clone()))
+            .transpose()
+            .map_err(|_| err("storage lock poisoned"))?;
         let processed = group.process_message(&self.provider, msg)?;
         // The sender's leaf, checked against the credential MLS verified (leaves are reused after a removal).
         let credential = processed.credential().clone();
@@ -433,7 +494,13 @@ impl Party {
             ProcessedMessageContent::StagedCommitMessage(c) => {
                 let by = sender.ok_or_else(|| err("commit from outside the group"))?;
                 if committer.is_some_and(|allowed| *allowed != by) {
-                    return Err(err("only the group's creator can change who is in it"));
+                    let id = group.group_id().clone();
+                    drop(c);
+                    if let Some(backup) = backup {
+                        *self.provider.storage().values.write().map_err(|_| err("storage lock poisoned"))? = backup;
+                        self.group = Some(MlsGroup::load(self.provider.storage(), &id)?.ok_or_else(|| err("group missing after restore"))?);
+                    }
+                    return Ok(Decrypted::Unauthorized { by });
                 }
                 let added = c
                     .add_proposals()
@@ -582,13 +649,69 @@ mod tests {
         bob.decrypt_from(&commit, Some(&a)).unwrap();
         // Bob tries to remove Carol: the others refuse it before applying anything.
         let rogue = bob.remove_member(&carol.fingerprint()).unwrap();
-        let err = alice.decrypt_from(&rogue, Some(&a)).unwrap_err().to_string();
-        assert!(err.contains("creator"), "{err}");
-        assert!(carol.decrypt_from(&rogue, Some(&a)).is_err());
+        assert_eq!(alice.decrypt_from(&rogue, Some(&a)).unwrap(), Decrypted::Unauthorized { by: bob.fingerprint() });
+        assert!(matches!(carol.decrypt_from(&rogue, Some(&a)), Ok(Decrypted::Unauthorized { .. })));
         assert_eq!(alice.members().len(), 3);
+        assert_eq!(carol.members().len(), 3, "not applied: Carol is still in");
         // Alice and Carol still talk.
         let ct = alice.encrypt(b"ok").unwrap();
         assert_eq!(app(carol.decrypt_from(&ct, Some(&a)).unwrap()).1, b"ok");
+    }
+
+    #[test]
+    fn an_admin_invites_and_the_applier_lets_them_in() {
+        let (mut alice, mut bob, _) = connect();
+        let a = alice.fingerprint();
+        // Bob (an admin) makes the invite: join requests go to Alice's mailbox, pinned to Bob's key.
+        let by_bob = bob.invite_for_applier("http://relay.example", "alice-mbx", 600).unwrap();
+        assert_eq!(by_bob.fingerprint, bob.fingerprint());
+        // Bob's request (inside MLS) hands Alice the secret; she also has an invite of her own open.
+        alice.add_group_invite(by_bob.secret, by_bob.expires);
+        let by_alice = alice.invite_to_group("http://relay.example", "alice-mbx", 600).unwrap();
+        let mut alice = Party::load(&alice.save().unwrap()).unwrap(); // both survive a restart
+
+        let mut dave = Party::new("dave").unwrap();
+        let (req, _) = dave.make_join(&by_bob, None).unwrap();
+        let (welcome, commit, _, _) = alice.accept_join_group(&req).unwrap();
+        dave.process_welcome(&by_bob, &welcome).unwrap(); // Bob's key is in the group: accepted
+        assert!(matches!(bob.decrypt_from(&commit, Some(&a)).unwrap(), Decrypted::Commit { .. }));
+        // Single use: the same request again is refused; Alice's own invite still works.
+        assert!(alice.accept_join_group(&req).is_err());
+        let mut erin = Party::new("erin").unwrap();
+        let (req, _) = erin.make_join(&by_alice, None).unwrap();
+        let (welcome, commit, _, _) = alice.accept_join_group(&req).unwrap();
+        erin.process_welcome(&by_alice, &welcome).unwrap();
+        for p in [&mut bob, &mut dave] {
+            assert!(matches!(p.decrypt_from(&commit, Some(&a)).unwrap(), Decrypted::Commit { .. }));
+        }
+        assert_eq!(alice.members().len(), 4);
+        let ct = dave.encrypt(b"thanks bob").unwrap();
+        assert_eq!(app(erin.decrypt_from(&ct, Some(&a)).unwrap()).0, dave.fingerprint());
+        // An invite nobody registered with the applier opens nothing.
+        let stray = bob.invite_for_applier("http://relay.example", "alice-mbx", 600).unwrap();
+        let (req, _) = Party::new("x").unwrap().make_join(&stray, None).unwrap();
+        assert!(alice.accept_join_group(&req).is_err());
+    }
+
+    #[test]
+    fn after_a_hand_over_an_early_commit_waits_for_it() {
+        let (mut alice, mut bob, _) = connect();
+        let (a, b) = (alice.fingerprint(), bob.fingerprint());
+        let mut carol = Party::new("carol").unwrap();
+        let commit = add(&mut alice, &mut carol);
+        bob.decrypt_from(&commit, Some(&a)).unwrap();
+        // Alice hands the applier role to Bob (an app message; the app switches `committer`).
+        // Bob removes nobody yet but adds Dave; Carol gets Bob's commit before Alice's hand-over.
+        let mut dave = Party::new("dave").unwrap();
+        let commit = add(&mut bob, &mut dave);
+        assert_eq!(carol.decrypt_from(&commit, Some(&a)).unwrap(), Decrypted::Unauthorized { by: b });
+        assert_eq!(carol.members().len(), 3, "held, not applied");
+        // The hand-over arrives; Carol retries the held commit with Bob as committer.
+        assert!(matches!(carol.decrypt_from(&commit, Some(&b)).unwrap(), Decrypted::Commit { .. }));
+        assert!(matches!(alice.decrypt_from(&commit, Some(&b)).unwrap(), Decrypted::Commit { .. }));
+        assert_eq!(carol.members().len(), 4);
+        let ct = dave.encrypt(b"hi").unwrap();
+        assert_eq!(app(carol.decrypt_from(&ct, Some(&b)).unwrap()).1, b"hi");
     }
 
     #[test]
