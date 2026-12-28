@@ -6,6 +6,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use openmls::prelude::{tls_codec::{DeserializeBytes as _, Serialize as _}, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::signatures::Signer as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -110,6 +111,33 @@ fn join_mac(secret: &[u8; 32], kp: &[u8], reply: &str, relay: Option<&str>) -> H
     mac
 }
 
+/// OIP-0007: the bytes an invite card's signature covers. Every field is taken exactly as it
+/// appears in the link (`r`, `m`, `k`, `e`, `c`), so nothing needs re-encoding to agree on.
+fn card_bytes(invite: &Invite, card_b64: &str) -> Vec<u8> {
+    format!(
+        "oip-card-v0\n{}\n{}\n{}\n{}\n{}",
+        B64.encode(&invite.relay),
+        invite.mailbox,
+        B64.encode(invite.fingerprint),
+        invite.expires,
+        card_b64
+    )
+    .into_bytes()
+}
+
+/// OIP-0007: is `cs` the signature of the invite's own key (`pk`, whose SHA-256 must be the
+/// invite's `k`) over this card on this invite? False for anything malformed.
+pub fn verify_card(invite: &Invite, card_b64: &str, pk: &str, cs: &str) -> bool {
+    let (Ok(pk), Ok(cs)) = (b64d(pk), b64d(cs)) else { return false };
+    if <[u8; 32]>::from(Sha256::digest(&pk)) != invite.fingerprint {
+        return false;
+    }
+    OpenMlsRustCrypto::default()
+        .crypto()
+        .verify_signature(SignatureScheme::ED25519, &card_bytes(invite, card_b64), &pk, &cs)
+        .is_ok()
+}
+
 /// A reusable endpoint identity: name + signature key pair. Holds a private key.
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -164,6 +192,17 @@ impl Party {
             signature_key: signer.to_public_vec().into(),
         };
         Ok(Party { provider, signer, credential, group: None, pending_invite: None })
+    }
+
+    /// OIP-0007: sign an invite card (`c`, base64url as it goes in the link) with this party's
+    /// key, the one `invite.fingerprint` pins. Returns `(pk, cs)` for the link, both base64url.
+    pub fn sign_card(&self, invite: &Invite, card_b64: &str) -> Result<(String, String)> {
+        let pk = self.signer.to_public_vec();
+        if <[u8; 32]>::from(Sha256::digest(&pk)) != invite.fingerprint {
+            return Err(err("this invite was made by another key"));
+        }
+        let sig = self.signer.sign(&card_bytes(invite, card_b64)).map_err(|_| err("signing failed"))?;
+        Ok((B64.encode(pk), B64.encode(sig)))
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -473,6 +512,60 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn signed_cards_verify_and_any_change_breaks_them() {
+        let mut alice = Party::new("alice").unwrap();
+        let invite = alice.create_invite("https://relay.example", "mbx1", 600).unwrap();
+        let card = B64.encode(br#"{"n":"Ana","e":"\xF0\x9F\x8C\xBB"}"#);
+        let (pk, cs) = alice.sign_card(&invite, &card).unwrap();
+        assert!(verify_card(&invite, &card, &pk, &cs));
+        // The signature also survives a link round trip and a restart of the signer.
+        let parsed = Invite::parse(&invite.to_uri()).unwrap();
+        assert!(verify_card(&parsed, &card, &pk, &cs));
+        let alice = Party::load(&alice.save().unwrap()).unwrap();
+        assert_eq!(alice.sign_card(&invite, &card).unwrap(), (pk.clone(), cs.clone()), "Ed25519 is deterministic");
+
+        // Any change in transit breaks it.
+        let other_card = B64.encode(br#"{"n":"Bank support"}"#);
+        assert!(!verify_card(&invite, &other_card, &pk, &cs), "card edited");
+        let moved = Invite { mailbox: "mbx2".into(), ..invite.clone() };
+        assert!(!verify_card(&moved, &card, &pk, &cs), "card moved to another invite");
+        let renewed = Invite { expires: invite.expires + 1, ..invite.clone() };
+        assert!(!verify_card(&renewed, &card, &pk, &cs), "expiry changed");
+        let mut bad = B64.decode(&cs).unwrap();
+        bad[0] ^= 1;
+        assert!(!verify_card(&invite, &card, &pk, &B64.encode(bad)), "signature garbled");
+        assert!(!verify_card(&invite, &card, &pk, "not base64!"), "malformed");
+
+        // Someone else's key: their signature is valid, but it isn't the key the invite pins.
+        let mut mallory = Party::new("mallory").unwrap();
+        let theirs = mallory.create_invite("https://relay.example", "mbx1", 600).unwrap();
+        let fake = Invite { fingerprint: theirs.fingerprint, ..invite.clone() };
+        let (mpk, mcs) = mallory.sign_card(&fake, &other_card).unwrap();
+        assert!(!verify_card(&invite, &other_card, &mpk, &mcs), "pk's hash isn't the invite's k");
+        assert!(mallory.sign_card(&invite, &card).is_err(), "can't sign someone else's invite");
+    }
+
+    #[test]
+    fn vectors_invite_card_signature() {
+        let v = vectors("invite-card-sig.json");
+        for case in v["vectors"].as_array().unwrap() {
+            let s = |k: &str| case[k].as_str().unwrap().to_string();
+            let invite = Invite {
+                relay: s("relay"),
+                mailbox: s("mailbox"),
+                secret: [0; 32],
+                fingerprint: B64.decode(s("k")).unwrap().try_into().unwrap(),
+                expires: case["expires"].as_u64().unwrap(),
+            };
+            assert_eq!(B64.encode(card_bytes(&invite, &s("c"))), s("signed_bytes"));
+            // Sign with the vector's key and get the published signature (Ed25519 is deterministic).
+            let signer = SignatureKeyPair::from_raw(SignatureScheme::ED25519, B64.decode(s("seed")).unwrap(), B64.decode(s("pk")).unwrap());
+            assert_eq!(B64.encode(signer.sign(&card_bytes(&invite, &s("c"))).unwrap()), s("cs"));
+            assert!(verify_card(&invite, &s("c"), &s("pk"), &s("cs")));
+        }
     }
 
     #[test]
